@@ -1,6 +1,7 @@
 import type { Definition, Image, ImageReference, Link, LinkReference, RootContent } from 'mdast';
 import { parseMarkdownSnapshot } from '../core/markdown-snapshot.ts';
 import { buildPreviewProjection, resolvePreviewFragment } from '../core/preview-projection.ts';
+import { extractSections, sectionFragmentIds } from '../core/sections.ts';
 
 export interface LocalLink {
   label: string;
@@ -40,6 +41,14 @@ export function markdownAnchors(source: string) {
 
 export function hasAnchor(fragment: string, anchors: ReadonlySet<string>): boolean {
   return resolvePreviewFragment('#' + fragment, anchors) !== null;
+}
+
+export function markdownAnchorLine(rawSource: string, fragment: string): number | undefined {
+  const tree = extractSections(rawSource);
+  const ids = sectionFragmentIds(tree);
+  const id = resolvePreviewFragment('#' + fragment, new Set(ids));
+  const section = id ? tree.sections[ids.indexOf(id)] : undefined;
+  return section ? rawSource.slice(0, section.headingRange.start).split(/\r\n|\r|\n/u).length : undefined;
 }
 
 export function offsetAtLine(source: string, line: number): number {

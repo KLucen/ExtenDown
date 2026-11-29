@@ -9,7 +9,8 @@ import './workspace-panel.css';
 interface Root { id: string; name: string; path: string }
 interface Entry { name: string; path: string; directory: boolean; document: boolean; linked: boolean }
 interface Listing { entries: Entry[]; limited: boolean }
-interface DocumentListing extends Listing { skipped: number }
+interface DocumentListing extends Listing { skipped: number; scanId: string | null }
+interface DocumentScanRequest { workspaceId: string; scanId: string | null; stopped: boolean }
 interface CurrentFile { relative: string; status: WorkspaceDiskStatus }
 interface SearchHit { path: string; line: number | null; preview: string | null }
 interface SearchResults { hits: SearchHit[]; limited: boolean; skipped: number }
@@ -20,6 +21,7 @@ interface NameEdit { kind: 'create' | 'rename'; path: string; value: string }
 
 const ROOT_PATH = '';
 const ROOT_ONLY = [ROOT_PATH];
+const DOCUMENTS_PER_PAGE = 100;
 const parentPath = (path: string) => path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
 
 interface WorkspacePanelProps {
@@ -41,6 +43,8 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
   const [tab, setTab] = useState<'documents' | 'tree' | 'search' | 'links'>('documents');
   const [documents, setDocuments] = useState<DocumentListing | null>(null);
   const [documentsError, setDocumentsError] = useState('');
+  const [documentPage, setDocumentPage] = useState(0);
+  const [documentsStatus, setDocumentsStatus] = useState<'idle' | 'scanning' | 'stopped'>('idle');
   const [query, setQuery] = useState('');
   const [inContents, setInContents] = useState(false);
   const [results, setResults] = useState<SearchResults | null>(null);
@@ -57,12 +61,15 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
   const nameDialog = useRef<HTMLDialogElement>(null);
   const jump = useRef(onJumpToPosition);
   const diskStatus = useRef(session.noteWorkspaceDiskStatus);
+  const visibleTab = useRef(open ? tab : null);
   const statusVersion = useRef(0);
   const searchVersion = useRef(0);
-  const documentsVersion = useRef(0);
+  const documentsRequest = useRef<DocumentScanRequest | null>(null);
+  const scannedWorkspace = useRef<string | null>(null);
   const handledLocation = useRef(session.workspaceLocation);
   jump.current = onJumpToPosition;
   diskStatus.current = session.noteWorkspaceDiskStatus;
+  visibleTab.current = open ? tab : null;
 
   useEffect(() => {
     const location = session.workspaceLocation;
@@ -90,11 +97,12 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
     return () => window.removeEventListener('pointerdown', dismiss);
   }, [menu]);
 
-  const loadDirectories = useCallback(async (selected: Root, paths: string[]) => {
-    await Promise.all(paths.map(async relative => {
+  const loadDirectories = useCallback(async (selected: Root, paths: string[], signal?: AbortSignal) => {
+    for (const relative of paths) {
+      if (signal?.aborted || rootRef.current?.id !== selected.id) return;
       try {
         const entries = await invoke<Listing>('workspace_list', { workspaceId: selected.id, relative });
-        if (rootRef.current?.id !== selected.id) return;
+        if (signal?.aborted || rootRef.current?.id !== selected.id) return;
         setFolders(previous => JSON.stringify(previous[relative]) === JSON.stringify(entries)
           ? previous : { ...previous, [relative]: entries });
         setFolderErrors(previous => {
@@ -104,7 +112,7 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
           return remaining;
         });
       } catch (reason) {
-        if (rootRef.current?.id !== selected.id) return;
+        if (signal?.aborted || rootRef.current?.id !== selected.id) return;
         const failure = errorMessage(reason, '无法读取文件夹。');
         setFolders(previous => {
           if (!(relative in previous)) return previous;
@@ -114,22 +122,62 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
         });
         setFolderErrors(previous => previous[relative] === failure ? previous : { ...previous, [relative]: failure });
       }
-    }));
+    }
+  }, []);
+
+  const stopDocuments = useCallback((showStopped = true) => {
+    const request = documentsRequest.current;
+    if (!request) return;
+    documentsRequest.current = null;
+    request.stopped = true;
+    if (request.scanId) {
+      void invoke('workspace_cancel_documents', {
+        workspaceId: request.workspaceId, scanId: request.scanId,
+      }).catch(() => {});
+    }
+    if (showStopped) setDocumentsStatus('stopped');
   }, []);
 
   const loadDocuments = useCallback(async (selected: Root) => {
-    const version = ++documentsVersion.current;
+    if (rootRef.current?.id !== selected.id || visibleTab.current !== 'documents') return;
+    stopDocuments(false);
+    const request: DocumentScanRequest = { workspaceId: selected.id, scanId: null, stopped: false };
+    documentsRequest.current = request;
+    scannedWorkspace.current = selected.id;
+    setDocuments(null);
+    setDocumentPage(0);
+    if (list.current) list.current.scrollTop = 0;
+    setDocumentsError('');
+    setDocumentsStatus('scanning');
+    let entries: Entry[] = [];
     try {
-      const listing = await invoke<DocumentListing>('workspace_documents', { workspaceId: selected.id });
-      if (version !== documentsVersion.current || rootRef.current?.id !== selected.id) return;
-      setDocuments(listing);
-      setDocumentsError('');
+      do {
+        const batch = await invoke<DocumentListing>('workspace_documents', {
+          workspaceId: selected.id, scanId: request.scanId,
+        });
+        if (request.stopped || rootRef.current?.id !== selected.id) {
+          if (batch.scanId && batch.scanId !== request.scanId) {
+            void invoke('workspace_cancel_documents', {
+              workspaceId: selected.id, scanId: batch.scanId,
+            }).catch(() => {});
+          }
+          return;
+        }
+        request.scanId = batch.scanId;
+        entries = entries.concat(batch.entries);
+        setDocuments({ ...batch, entries });
+      } while (request.scanId);
     } catch (reason) {
-      if (version !== documentsVersion.current || rootRef.current?.id !== selected.id) return;
-      setDocuments(null);
-      setDocumentsError(errorMessage(reason, '无法读取工作区文档。'));
+      if (!request.stopped && rootRef.current?.id === selected.id) {
+        setDocumentsError(errorMessage(reason, '无法读取工作区文档。'));
+      }
+    } finally {
+      if (documentsRequest.current === request) {
+        stopDocuments(false);
+        setDocumentsStatus('idle');
+      }
     }
-  }, []);
+  }, [stopDocuments]);
 
   const documentId = session.view.documentId;
   const documentPath = session.view.path;
@@ -162,13 +210,14 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
   }, [root, documentId, documentPath, revision, updateCurrent]);
 
   useEffect(() => {
-    if (!root || !open) return;
+    if (!root || !open || tab !== 'tree') return;
+    const controller = new AbortController();
     let updating = false;
     const refresh = async () => {
       if (document.visibilityState !== 'visible' || updating) return;
       updating = true;
       try {
-        await loadDirectories(root, expanded);
+        await loadDirectories(root, expanded, controller.signal);
       } finally {
         updating = false;
       }
@@ -178,36 +227,49 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
     const onFocus = () => void refresh();
     window.addEventListener('focus', onFocus);
     return () => {
+      controller.abort();
       window.clearInterval(timer);
       window.removeEventListener('focus', onFocus);
     };
-  }, [root, expanded, open, loadDirectories]);
+  }, [root, expanded, open, tab, loadDirectories]);
 
   useEffect(() => {
     if (!root || !open || tab !== 'documents') return;
-    const onFocus = () => void loadDocuments(root);
-    onFocus();
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [root, open, tab, loadDocuments]);
+    if (scannedWorkspace.current !== root.id) void loadDocuments(root);
+    return () => stopDocuments();
+  }, [root, open, tab, loadDocuments, stopDocuments]);
 
   useEffect(() => {
     if (!locate || !list.current) return;
+    if (tab === 'documents') {
+      const index = documents?.entries.findIndex(entry => entry.path === locate) ?? -1;
+      if (index === -1) return;
+      const page = Math.floor(index / DOCUMENTS_PER_PAGE);
+      if (page !== documentPage) {
+        setDocumentPage(page);
+        return;
+      }
+    }
     const element = Array.from(list.current.querySelectorAll<HTMLButtonElement>('button[data-relative]'))
       .find(button => button.dataset.relative === locate);
     if (!element) return;
     element.scrollIntoView({ block: 'nearest' });
     element.focus({ preventScroll: true });
     setLocate(null);
-  }, [folders, documents, locate, tab, open]);
+  }, [folders, documents, documentPage, locate, tab, open]);
 
   function activateRoot(selected: Root | null) {
+    stopDocuments(false);
+    scannedWorkspace.current = null;
     rootRef.current = selected;
+    session.setWorkspaceImageScope(selected?.id ?? null);
     searchVersion.current += 1;
     setRoot(selected);
     setFolders({});
     setFolderErrors({});
     setDocuments(null);
+    setDocumentPage(0);
+    setDocumentsStatus('idle');
     setDocumentsError('');
     setExpanded(ROOT_ONLY);
     setActiveFolder(ROOT_PATH);
@@ -300,6 +362,12 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
     setMenu(null);
   }
 
+  function changeDocumentPage(page: number) {
+    setMenu(null);
+    setDocumentPage(page);
+    if (list.current) list.current.scrollTop = 0;
+  }
+
   async function trashEntry(selected: Root, entry: Entry) {
     closeMenu(true);
     if (!session.canLeaveInput() || !await confirmation.confirm({
@@ -316,8 +384,9 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
       }
       const remaining = expanded.filter(path => path !== entry.path && !path.startsWith(entry.path + '/'));
       setExpanded(remaining);
-      await loadDirectories(selected, remaining);
-      if (tab === 'documents') await loadDocuments(selected);
+      scannedWorkspace.current = null;
+      if (tab === 'tree') await loadDirectories(selected, remaining);
+      if (visibleTab.current === 'documents') void loadDocuments(selected);
     }, '无法移到回收站。');
   }
 
@@ -335,7 +404,7 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
         setExpanded(directories);
         setActiveFolder(retarget(activeFolder));
         setLocate(updated);
-        await loadDirectories(root, directories);
+        if (tab === 'tree') await loadDirectories(root, directories);
       } else {
         const created = await invoke<string>('workspace_create', { workspaceId: root.id, parent: path, name: value });
         setExpanded(previous => [...new Set([...previous, path])]);
@@ -343,7 +412,8 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
         await loadDirectories(root, [path]);
         openFile(created);
       }
-      if (tab === 'documents') await loadDocuments(root);
+      scannedWorkspace.current = null;
+      if (visibleTab.current === 'documents') void loadDocuments(root);
       setTab(tab === 'documents' ? 'documents' : 'tree');
       setNameEdit(null);
     }, '无法保存工作区项目。');
@@ -466,9 +536,9 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
       <button type="button" disabled={busy} onClick={chooseRoot}>{root ? '更换文件夹' : '打开文件夹'}</button>
       {root && <>
         <button type="button" disabled={busy} onClick={() => void run(async () => {
-          await loadDirectories(root, expanded);
+          if (tab === 'tree') await loadDirectories(root, expanded);
           if (documentId) await updateCurrent(root, documentId);
-          if (tab === 'documents') await loadDocuments(root);
+          if (tab === 'documents') void loadDocuments(root);
         }, '无法刷新工作区。')}>刷新</button>
         <button type="button" disabled={busy} onClick={closeRoot}>关闭文件夹</button>
       </>}
@@ -489,15 +559,22 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
         </div>
         <div className="workspace-list" ref={list}>{renderDirectory(ROOT_PATH, 0)}</div>
       </>}
-      {tab === 'documents' && (
-        <div className="workspace-list workspace-results" ref={list}>
-          {documentsError && <p className="workspace-empty error" role="alert">{documentsError}</p>}
-          {!documentsError && <p className="workspace-empty" role="status">
-            {documents ? `${documents.entries.length} 个文档` : '正在读取…'}
+      {tab === 'documents' && <>
+        <div className="workspace-controls workspace-document-controls">
+          <p className="workspace-empty" role="status">
+            {documentsStatus === 'scanning'
+              ? `正在扫描 · 已找到 ${documents?.entries.length ?? 0} 个文档`
+              : `${documents?.entries.length ?? 0} 个文档`}
+            {documentsStatus === 'stopped' && ' · 扫描已停止'}
             {documents?.limited && ' · 已达扫描上限'}
             {Boolean(documents?.skipped) && ' · 无法读取 ' + documents?.skipped + ' 个文件夹'}
-          </p>}
-          {documents?.entries.map(entry => <div className="workspace-file-row" data-active={current?.relative === entry.path}
+          </p>
+          {documentsStatus === 'scanning' && <button type="button" onClick={() => stopDocuments()}>停止扫描</button>}
+        </div>
+        <div className="workspace-list workspace-results" ref={list}>
+          {documentsError && <p className="workspace-empty error" role="alert">{documentsError}</p>}
+          {documents?.entries.slice(documentPage * DOCUMENTS_PER_PAGE, (documentPage + 1) * DOCUMENTS_PER_PAGE)
+            .map(entry => <div className="workspace-file-row" data-active={current?.relative === entry.path}
             key={entry.path} onContextMenu={event => contextMenu(event, entry)}>
             <button type="button" className="workspace-file-name" data-relative={entry.path} title={entry.path}
               aria-current={current?.relative === entry.path ? 'page' : undefined}
@@ -513,7 +590,13 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
               }}>⋯</button>
           </div>)}
         </div>
-      )}
+        {documents && documents.entries.length > DOCUMENTS_PER_PAGE && <div className="workspace-controls workspace-page-controls">
+          <button type="button" disabled={documentPage === 0} onClick={() => changeDocumentPage(documentPage - 1)}>上一页</button>
+          <span>第 {documentPage + 1} / {Math.ceil(documents.entries.length / DOCUMENTS_PER_PAGE)} 页</span>
+          <button type="button" disabled={(documentPage + 1) * DOCUMENTS_PER_PAGE >= documents.entries.length}
+            onClick={() => changeDocumentPage(documentPage + 1)}>下一页</button>
+        </div>}
+      </>}
       {tab === 'search' && <>
         <form className="workspace-search" onSubmit={submitSearch}>
           <label><span>搜索范围</span><select value={inContents ? 'text' : 'name'} onChange={event => {

@@ -457,7 +457,10 @@ async fn read_document_image(
         .clone();
     let image = path
         .as_deref()
-        .and_then(|path| image_path(path, &reference))
+        .and_then(|path| {
+            workspace::workspace_image_path(&window, path, &reference)
+                .map_or_else(|| image_path(path, &reference), Result::ok)
+        })
         .and_then(|path| bounded_read(&path, 8 * 1024 * 1024).ok())
         .and_then(|bytes| {
             image_mime(&bytes).map(|mime| format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
@@ -557,6 +560,7 @@ fn main() {
             }
         }))
         .setup(|app| {
+            components::start_initial_installations(app.handle());
             let cwd = std::env::current_dir()?;
             let paths = argument_paths(std::env::args_os().skip(1).map(PathBuf::from), &cwd);
             let mut paths = paths.into_iter();
@@ -612,18 +616,21 @@ fn main() {
             set_default_markdown_app,
             updates::check_for_updates,
             updates::open_update_release,
+            updates::open_external_document_link,
             export::save_export,
             components::installed_components,
             components::install_official_component,
             components::uninstall_official_component,
-            components::consume_initial_component_selection,
+            components::cancel_official_component_installation,
             plugin_catalog::list_repository_plugins,
             plugin_catalog::download_repository_plugin,
             workspace::choose_workspace,
             workspace::close_workspace,
             workspace::workspace_list,
             workspace::workspace_documents,
+            workspace::workspace_cancel_documents,
             workspace::workspace_open,
+            workspace::workspace_resolve_document_link,
             workspace::workspace_current_file,
             workspace::workspace_initial_location,
             workspace::workspace_create,

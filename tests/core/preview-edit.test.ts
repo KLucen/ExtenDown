@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildPreviewFormatPatch, buildPreviewParagraphSplitPatch, buildPreviewTablePatch, buildPreviewTextPatch, collectPreviewEdits, type PreviewSourcePatch } from '../../src/core/preview-edit.ts';
+import { buildPreviewLeafPatch } from '../../src/core/preview-inline-leaf.ts';
+import { parseMarkdownSnapshot } from '../../src/core/markdown-snapshot.ts';
 
 const apply = (source: string, patch: PreviewSourcePatch) => {
   assert.equal(source.slice(patch.from, patch.to), patch.expected);
@@ -132,6 +134,81 @@ test('Enter makes a new empty paragraph at the current boundary and rejects spli
   const insert = buildPreviewTextPatch(next, split.nextBlock, '', 'Middle', false, true);
   assert.ok(insert);
   assert.equal(apply(next, insert), 'First 👩‍💻\n\nMiddle\n\nNext');
+});
+
+test('adjacent text editing preserves links, code, math, and hard breaks verbatim', () => {
+  const source = '\uFEFF**文字 [link](other.md) 结尾** and `a  b` before  \r\n$x^2$ 后面';
+  const snapshot = parseMarkdownSnapshot(source, { math: true });
+  const leaves = collectPreviewEdits(snapshot).leaves;
+  const first = leaves.get(2);
+  const last = leaves.get(source.indexOf(' 后面') - 1);
+  assert.ok(first && last);
+  assert.deepEqual([...leaves.values()].map(leaf => leaf.text), ['文字 ', ' 结尾', ' and ', ' before', ' 后面']);
+  const punctuation = buildPreviewLeafPatch(snapshot, first, '文字 !', true);
+  assert.ok(punctuation);
+  assert.equal(apply(source, punctuation.patch), source.replace('文字 ', '文字 \\!'));
+  const space = buildPreviewLeafPatch(snapshot, last, ' 后面 ', true);
+  assert.ok(space);
+  const spaced = apply(source, space.patch);
+  const word = buildPreviewLeafPatch(parseMarkdownSnapshot(spaced, { math: true }), space.leaf, ' 后面继续', true);
+  assert.ok(word);
+  assert.equal(apply(spaced, word.patch), source.replace(' 后面', ' 后面继续'));
+  assert.equal(buildPreviewLeafPatch(snapshot, space.leaf, '过期', true), null);
+});
+
+test('clear and rewrite an adjacent text leaf without changing the protected node', () => {
+  const source = '[原链接](other.md) 后缀';
+  const snapshot = parseMarkdownSnapshot(source);
+  const [leaf] = collectPreviewEdits(snapshot).leaves.values();
+  const erased = buildPreviewLeafPatch(snapshot, leaf, '', false);
+  assert.ok(erased);
+  const next = apply(source, erased.patch);
+  assert.equal(next, '[原链接](other.md)');
+  const rewrite = buildPreviewLeafPatch(parseMarkdownSnapshot(next), erased.leaf, ' 新后缀', false);
+  assert.ok(rewrite);
+  assert.equal(apply(next, rewrite.patch), '[原链接](other.md) 新后缀');
+});
+
+test('Enter continues a quote, nested list, and ordered task with their original markers', () => {
+  const examples = [
+    ['> > 中文 First', '> > 中文\n> >\n> > First'],
+    ['- parent\n  + 中文 First', '- parent\n  + 中文\n  + First'],
+    ['> 8) [x] 中文 First', '> 8) [x] 中文\n> 9) [ ] First'],
+  ];
+  for (const [source, expected] of examples) {
+    const offset = source.indexOf('中文');
+    const patch = buildPreviewParagraphSplitPatch(source, offset, '中文 First', '中文 First', { start: 2, end: 2 }, false);
+    assert.ok(patch);
+    assert.equal(apply(source, patch), expected);
+    assert.equal(collectPreviewEdits(expected).text.get(patch.nextBlock), 'First');
+  }
+});
+
+test('Enter at the end of a task or quote leaves a writable empty slot in that container', () => {
+  const examples = [
+    ['- [x] 中文', '- [x] 中文\n- [ ] 新正文', 'li'],
+    ['> 中文', '> 中文\n>\n> 新正文', 'blockquote'],
+  ];
+  for (const [source, expected, tag] of examples) {
+    const patch = buildPreviewParagraphSplitPatch(source, source.indexOf('中文'), '中文', '中文', { start: 2, end: 2 }, false);
+    assert.ok(patch?.empty);
+    assert.equal(patch.container?.tagName, tag);
+    const next = apply(source, patch);
+    const insert = buildPreviewTextPatch(next, patch.nextBlock, '', '新正文', false, true);
+    assert.ok(insert);
+    assert.equal(apply(next, insert), expected);
+  }
+});
+
+test('same-source consumers share the parsed snapshot across consecutive revisions', () => {
+  const source = '# title\n\n$x$';
+  const base = parseMarkdownSnapshot(source);
+  const math = parseMarkdownSnapshot(source, { math: true });
+  assert.notEqual(base, math);
+  assert.equal(parseMarkdownSnapshot(source), base);
+  parseMarkdownSnapshot(source + ' edit');
+  assert.equal(parseMarkdownSnapshot(source), base);
+  assert.equal(parseMarkdownSnapshot(source, { math: true }), math);
 });
 
 test('preview formatting joins native text and the shared formatting command in one patch', () => {

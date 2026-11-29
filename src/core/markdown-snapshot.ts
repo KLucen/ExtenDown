@@ -16,8 +16,19 @@ export interface MarkdownSnapshot {
   readonly root: Root;
 }
 
+// Keep an active reading revision and its successor while a preview edit is
+// in flight. Separate dialects prevent optional math detection from evicting
+// the tree used by rendering and navigation.
+const snapshots: [MarkdownSnapshot[], MarkdownSnapshot[]] = [[], []];
+
 export function parseMarkdownSnapshot(source: string, { math = false } = {}): MarkdownSnapshot {
+  const recent = snapshots[Number(math)];
+  const cached = recent.find(snapshot => snapshot.source === source);
+  if (cached) return cached;
   const bomOffset = source.startsWith('\uFEFF') ? 1 : 0;
   const body = source.slice(bomOffset);
-  return { source, body, bomOffset, root: (math ? mathProcessor : processor).parse(body) as Root };
+  const snapshot: MarkdownSnapshot = { source, body, bomOffset, root: (math ? mathProcessor : processor).parse(body) as Root };
+  recent.unshift(snapshot);
+  if (recent.length > 2) recent.pop();
+  return snapshot;
 }

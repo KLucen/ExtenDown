@@ -37,7 +37,11 @@ pub struct RecoveryDraft {
 impl RecoveryDraft {
     pub fn write(directory: &Path, session: &DocumentSession, source: String) -> CommandResult<()> {
         if source.len() as u64 > MAX_DOCUMENT_BYTES || source.contains('\0') {
-            return Err("invalid-source");
+            return Err(if source.contains('\0') {
+                "invalid-source"
+            } else {
+                "draft-too-large"
+            });
         }
         let document = &session.document;
         let draft = Self {
@@ -233,6 +237,34 @@ mod tests {
         assert!(detached.document.path.is_none());
         assert_eq!(detached.document.source, "# Restored\r\n");
         assert_eq!(fs::read(original).unwrap(), b"external");
+    }
+
+    #[test]
+    fn restores_crlf_draft_that_only_exceeds_the_disk_limit_after_encoding() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("nearly-full.md");
+        let line_count = MAX_DOCUMENT_BYTES as usize / 3;
+        let original_source = "a\r\n".repeat(line_count);
+        fs::write(&original, &original_source).unwrap();
+        let original = original.canonicalize().unwrap();
+        let session = DocumentSession::open(original.clone()).unwrap();
+        let mut draft = "a\n".repeat(line_count);
+        draft.push_str("end");
+        let id = session.document.document_id.clone();
+
+        let drafts = directory.path().join("drafts");
+        RecoveryDraft::write(&drafts, &session, draft.clone()).unwrap();
+        assert_eq!(RecoveryDraft::list(&drafts).len(), 1);
+        let mut restored = RecoveryDraft::read(&drafts, &id)
+            .unwrap()
+            .restore(true)
+            .unwrap();
+        assert_eq!(restored.document.source, original_source.clone() + "end");
+        assert_eq!(
+            restored.save(original.clone(), &draft, 0).err(),
+            Some("file-too-large")
+        );
+        assert_eq!(fs::read_to_string(&original).unwrap(), original_source);
     }
 
     #[test]

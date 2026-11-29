@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import type { previewPdfLayout } from '../core/export/raster-export.ts';
 import {
   exportFilename, exportHtmlPage, prepareExportContent, saveExportArtifact,
   type DocumentSnapshot, type ExportContent, type ExportFormat, type ExportOptions,
@@ -40,16 +41,29 @@ export function ExportDialog({ snapshot, formats = FORMATS, onClose, onSaved }: 
   const [preparation, setPreparation] = useState<{ snapshot: DocumentSnapshot; content: ExportContent } | null>(null);
   const prepared = preparation?.snapshot === snapshot ? preparation.content : null;
   const [busy, setBusy] = useState(false);
+  const job = useRef<AbortController | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [progress, setProgress] = useState<{ completed: number; total: number }>();
   const [error, setError] = useState('');
+  const [previewError, setPreviewError] = useState('');
   const filename = format && exportFilename(snapshot.name, format) + (imageFormat && splitImages ? '.zip' : '');
   const hasContent = Boolean(prepared?.body.trim());
-  const options = { title, background, scale, paper, orientation, marginMm, splitImages };
+  const options = useMemo(() => ({ title, background, scale, paper, orientation, marginMm, splitImages }),
+    [title, background, scale, paper, orientation, marginMm, splitImages]);
+  const [pagination, setPagination] = useState<{ options: typeof options; layout: Awaited<ReturnType<typeof previewPdfLayout>> }>();
+  const layout = format === 'pdf' && pagination?.options === options ? pagination.layout : undefined;
+  const [requestedPage, setRequestedPage] = useState(0);
+  const currentPage = layout ? Math.min(requestedPage, layout.pages.length - 1) : 0;
+  const [pageImage, setPageImage] = useState<{ layout: NonNullable<typeof layout>; index: number; url: string }>();
 
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
     dialog.showModal();
-    return () => dialog.close();
+    return () => {
+      job.current?.abort();
+      dialog.close();
+    };
   }, []);
 
   useEffect(() => {
@@ -63,38 +77,93 @@ export function ExportDialog({ snapshot, formats = FORMATS, onClose, onSaved }: 
   }, [snapshot]);
 
   const preview = useMemo(() =>
-    prepared && hasContent ? exportHtmlPage(prepared, { title, background }, true) : '',
-  [prepared, hasContent, title, background]);
+    format !== 'pdf' && prepared && hasContent ? exportHtmlPage(prepared, { title, background }, true) : '',
+  [format, prepared, hasContent, title, background]);
+
+  useEffect(() => {
+    setPreviewError('');
+    if (format !== 'pdf' || !prepared || !hasContent || busy) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void import('../core/export/raster-export.ts')
+        .then(module => module.previewPdfLayout(prepared, options, controller.signal))
+        .then(result => {
+          if (!controller.signal.aborted) setPagination({ options, layout: result });
+        }, failure => {
+          if (!controller.signal.aborted) setPreviewError(failure instanceof Error ? failure.message : '无法准备分页预览。');
+        });
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [format, prepared, hasContent, options, busy]);
+
+  useEffect(() => {
+    if (!layout) return;
+    const controller = new AbortController();
+    let url: string | undefined;
+    void import('../core/export/raster-export.ts')
+      .then(module => module.previewPdfPage(layout, currentPage, controller.signal))
+      .then(blob => {
+        if (controller.signal.aborted) return;
+        url = URL.createObjectURL(blob);
+        setPageImage({ layout, index: currentPage, url });
+      }, failure => {
+        if (!controller.signal.aborted) setPreviewError(failure instanceof Error ? failure.message : '无法显示此页。');
+      });
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [layout, currentPage]);
 
   function close() {
     ref.current?.close();
     onClose();
   }
 
+  function cancel() {
+    if (saving) return;
+    if (job.current) job.current.abort();
+    else close();
+  }
+
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!prepared || busy || !format) return;
+    if (!prepared || job.current || !format) return;
+    const controller = new AbortController();
+    job.current = controller;
     setBusy(true);
+    setProgress(undefined);
     setError('');
     try {
       const artifact = format === 'html'
         ? (await import('../core/export/save-html-export.ts')).exportPreparedHtml(snapshot, prepared, options)
-        : await (await import('../core/export/raster-export.ts')).exportRendered(format, snapshot, options, prepared);
+        : await (await import('../core/export/raster-export.ts')).exportRendered(format, snapshot, options, prepared, {
+          signal: controller.signal, onPage: (completed, total) => setProgress({ completed, total }),
+        });
+      controller.signal.throwIfAborted();
+      setSaving(true);
       const result = await saveExportArtifact(artifact);
       if (result) {
         onSaved(result);
         close();
       }
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : typeof failure === 'string' ? failure : '无法导出文件。');
+      if (!controller.signal.aborted) {
+        setError(failure instanceof Error ? failure.message : typeof failure === 'string' ? failure : '无法导出文件。');
+      }
     } finally {
+      job.current = null;
+      setSaving(false);
       setBusy(false);
     }
   }
 
   return (
     <dialog ref={ref} className="export-dialog" aria-labelledby={headingId}
-      onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
+      onCancel={event => { event.preventDefault(); cancel(); }}>
       <form className="export-form" onSubmit={save}>
         <header className="export-header">
           <h2 id={headingId}>导出文档</h2>
@@ -153,14 +222,24 @@ export function ExportDialog({ snapshot, formats = FORMATS, onClose, onSaved }: 
           </div>
           <section className="export-preview" aria-labelledby={previewTitleId}>
             <div className="export-preview-heading">
-              <h3 id={previewTitleId}>内容预览</h3>
-              {format && format !== 'html' && <p>分页和尺寸以导出文件为准</p>}
+              <h3 id={previewTitleId}>{format === 'pdf' ? '分页预览' : '内容预览'}</h3>
+              {layout && <div className="export-pages">
+                <button type="button" disabled={busy || currentPage === 0} onClick={() => setRequestedPage(currentPage - 1)}>上一页</button>
+                <span role="status">{currentPage + 1} / {layout.pages.length}</span>
+                <button type="button" disabled={busy || currentPage + 1 === layout.pages.length} onClick={() => setRequestedPage(currentPage + 1)}>下一页</button>
+              </div>}
             </div>
-            <div className="export-paper">
-              {preview ? <iframe className="export-frame" title="导出内容预览" sandbox="" srcDoc={preview} /> :
+            <div className={format === 'pdf' ? 'export-paper export-paper-paged' : 'export-paper'}>
+              {layout && pageImage?.layout === layout && pageImage.index === currentPage
+                ? <div className="export-page" style={{ aspectRatio: `${layout.widthMm} / ${layout.heightMm}`,
+                  padding: `${layout.margin / layout.widthMm * 100}%`, background: layout.background }}>
+                  <img src={pageImage.url} alt={`第 ${currentPage + 1} 页排版`} />
+                </div>
+                : preview ? <iframe className="export-frame" title="导出内容预览" sandbox="" srcDoc={preview} /> :
                 <div className="export-preview-placeholder">
-                  {prepared ? <p>当前文档没有可预览的内容</p> :
-                    error ? <p>预览不可用</p> : <p role="status">正在准备预览…</p>}
+                  {previewError ? <p role="alert">{previewError}</p> :
+                    prepared && !hasContent ? <p>当前文档没有可预览的内容</p> :
+                      error ? <p>预览不可用</p> : <p role="status">正在准备预览…</p>}
                 </div>}
             </div>
           </section>
@@ -169,9 +248,10 @@ export function ExportDialog({ snapshot, formats = FORMATS, onClose, onSaved }: 
         <footer className="export-footer">
           <span className="export-filename" title={filename || undefined}>{filename}</span>
           <div className="export-actions">
-            <button type="button" className="export-cancel" disabled={busy} onClick={close}>取消</button>
+            <button type="button" className="export-cancel" disabled={saving} onClick={cancel}>{busy ? '取消导出' : '取消'}</button>
             <button type="submit" className="export-submit" disabled={busy || !prepared || !format}>
-              {busy ? '正在导出…' : format ? '导出 ' + format.toUpperCase() : '导出'}
+              {saving ? '正在保存…' : busy ? progress ? `已生成 ${progress.completed} / ${progress.total}` : '正在排版…' :
+                format ? '导出 ' + format.toUpperCase() : '导出'}
             </button>
           </div>
         </footer>

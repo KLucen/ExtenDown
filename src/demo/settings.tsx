@@ -30,23 +30,24 @@ type Component = ComponentId;
 const FULL_COMPONENTS = new Set<Component>(COMPONENTS);
 const NO_COMPONENTS = new Set<Component>();
 const OFFICIAL_THEME_ID = 'org.extendown.theme.midnight';
-let initialComponentSelection: Promise<Component[]> | undefined;
-
-function consumeInitialComponentSelection() {
-  initialComponentSelection ??= invoke<Component[]>('consume_initial_component_selection').catch(reason => {
-    initialComponentSelection = undefined;
-    throw reason;
-  });
-  return initialComponentSelection;
-}
 interface OfficialComponentSnapshot {
+  readonly version: string;
   readonly revision: number;
   readonly installed: string[];
   readonly pending: string[];
+  readonly operations: ComponentRecord<OfficialOperation>;
+  readonly errors: ComponentRecord<string>;
+  readonly startup_error: string | null;
 }
 
-type OfficialAction = 'install' | 'uninstall';
-interface OfficialOperation { id: Component; action: OfficialAction }
+type ComponentRecord<T> = Readonly<Partial<Record<Component, T>>>;
+type OfficialAction = 'install' | 'uninstall' | 'cancel';
+interface OfficialOperation { action: Exclude<OfficialAction, 'cancel'>; running: boolean }
+const OFFICIAL_COMMANDS: Record<OfficialAction, string> = {
+  install: 'install_official_component',
+  uninstall: 'uninstall_official_component',
+  cancel: 'cancel_official_component_installation',
+};
 
 interface RepositoryPlugin {
   readonly id: string;
@@ -124,7 +125,6 @@ export function useExtensions() {
   const [componentSnapshot, setComponentSnapshot] = useState<OfficialComponentSnapshot | null | undefined>(
     () => isTauri() ? undefined : null,
   );
-  const [automaticDownloads, setAutomaticDownloads] = useState<ReadonlySet<Component>>(NO_COMPONENTS);
   const [loaded, setLoaded] = useState<Partial<Record<LazyComponent, PluginModule>>>({});
   const [extensionError, setExtensionError] = useState('');
   const components = useMemo(() => componentSnapshot === null ? FULL_COMPONENTS : componentSnapshot
@@ -145,23 +145,6 @@ export function useExtensions() {
       const result = await invoke<OfficialComponentSnapshot | null>('installed_components');
       if (!active) return;
       acceptComponentSnapshot(result);
-      if (!result) return;
-      const selected = await consumeInitialComponentSelection();
-      if (!active) return;
-      setAutomaticDownloads(new Set(selected));
-      for (const id of selected) {
-        try {
-          acceptComponentSnapshot(await invoke<OfficialComponentSnapshot>('install_official_component', { componentId: id }));
-        } catch {
-          if (active) setExtensionError('部分安装器所选扩展未能下载，可在插件设置中重试。');
-        } finally {
-          if (active) setAutomaticDownloads(previous => {
-            const next = new Set(previous);
-            next.delete(id);
-            return next;
-          });
-        }
-      }
     }).catch(() => {
       if (active) setExtensionError('无法读取桌面版已安装组件。');
     });
@@ -172,8 +155,7 @@ export function useExtensions() {
   }, []);
 
   async function changeComponent(id: Component, action: OfficialAction) {
-    const command = action === 'install' ? 'install_official_component' : 'uninstall_official_component';
-    acceptComponentSnapshot(await invoke<OfficialComponentSnapshot>(command, { componentId: id }));
+    acceptComponentSnapshot(await invoke<OfficialComponentSnapshot>(OFFICIAL_COMMANDS[action], { componentId: id }));
     setExtensionError('');
   }
 
@@ -257,7 +239,7 @@ export function useExtensions() {
 
   return {
     preferences, update, registry, themes, style, dark: selectedTheme?.id === DARK_THEME.id || selectedTheme?.id === 'org.extendown.theme.midnight',
-    markdown, formats, focusAvailable, components, pendingComponents, automaticDownloads, extensionError,
+    markdown, formats, focusAvailable, components, pendingComponents, extensionError, componentSnapshot,
     componentsReady: componentSnapshot !== undefined, canManageComponents: componentSnapshot != null,
     install, changeComponent,
   };
@@ -269,11 +251,11 @@ function componentForFormat(format: ExportFormat): Component {
 
 type Extensions = ReturnType<typeof useExtensions>;
 
-function officialEnabled(prefs: Preferences, id: Component, format?: ExportFormat): boolean {
+function officialEnabled(prefs: Preferences, id: Component): boolean {
   if (id === 'focus') return prefs.presentation;
   if (id === 'theme') return !prefs.disabledThemes.includes(OFFICIAL_THEME_ID);
   if (id === 'math' || id === 'mermaid' || id === 'languages') return prefs[id];
-  return format ? prefs.formats.includes(format) : prefs.formats.includes('png') || prefs.formats.includes('jpg');
+  return id === 'images' ? prefs.formats.includes('png') || prefs.formats.includes('jpg') : prefs.formats.includes(id);
 }
 
 function toggleOfficial(prefs: Preferences, id: Component, enabled: boolean, format?: ExportFormat): Preferences {
@@ -292,56 +274,72 @@ interface PluginFilter {
   state: 'all' | Exclude<ExtensionState, 'loading'>;
 }
 
-function Components({ plugins, filter, operation, onChange }: {
+function Components({ plugins, filter, onChange }: {
   plugins: Extensions;
   filter: PluginFilter;
-  operation: OfficialOperation | null;
   onChange: (id: Component, action: OfficialAction) => void;
 }) {
-  const choices = OFFICIAL_COMPONENTS.flatMap(item => {
+  const choices = OFFICIAL_COMPONENTS.map(item => {
     const installed = plugins.components.has(item.id);
-    const formats: readonly (ExportFormat | undefined)[] = item.id === 'images' && installed ? ['png', 'jpg'] : [undefined];
-    return formats.map(format => {
-      const enabled = officialEnabled(plugins.preferences, item.id, format ?? (item.id === 'html' || item.id === 'pdf' ? item.id : undefined));
-      const state: ExtensionState = !plugins.componentsReady ? 'loading' : !installed ? 'missing' : enabled ? 'enabled' : 'disabled';
-      const label = format ? format.toUpperCase() + ' 导出' : item.name;
-      const pending = plugins.pendingComponents.has(item.id);
-      const status = pending ? '需重新下载' : installed ? (enabled ? '已安装 · 已启用' : '已安装 · 已停用') : '未安装';
-      const downloading = plugins.automaticDownloads.has(item.id);
-      return { ...item, format, label, installed, enabled, state, pending, status, downloading };
-    });
+    const enabled = officialEnabled(plugins.preferences, item.id);
+    const state: ExtensionState = !plugins.componentsReady ? 'loading' : !installed ? 'missing' : enabled ? 'enabled' : 'disabled';
+    const pending = plugins.pendingComponents.has(item.id);
+    const operation = plugins.componentSnapshot?.operations[item.id];
+    const error = plugins.componentSnapshot?.errors[item.id];
+    let status: string = EXTENSION_STATE_LABELS[state];
+    if (operation?.action === 'install') status = operation.running ? '正在下载' : '等待下载';
+    else if (operation?.action === 'uninstall') status = operation.running ? '正在卸载' : '等待卸载';
+    else if (installed) status = '已安装 · ' + status;
+    else if (pending) status = '需重新下载';
+    return { ...item, installed, enabled, state, pending, status, operation, error };
   }).filter(item => (filter.category === 'all' || item.category === filter.category) &&
     (filter.state === 'all' || filter.state === item.state) &&
-    matchesComponent(filter.query, item.label, item.name, item.aliases, item.id, item.description));
+    matchesComponent(filter.query, item.name, item.aliases, item.id, item.description));
 
   return <>
     {Object.entries(COMPONENT_CATEGORIES).map(([category, name]) => {
       const items = choices.filter(item => item.category === category);
       return items.length > 0 && <fieldset className="component-options" key={category}>
         <legend>{name}</legend>
-        {items.map(item => <div className="component-choice" key={item.format ?? item.id}>
-          <label>
-            {item.installed && <input type="checkbox" checked={item.enabled} onChange={event => {
-              const enabled = event.target.checked;
-              plugins.update(state => toggleOfficial(state, item.id, enabled, item.format));
-            }} />}
-            <span><strong>{item.label}</strong> <small>{item.status}</small><small>{item.description}</small></span>
-          </label>
+        {items.map(item => <div className="component-choice" key={item.id}>
+          <div className="component-details">
+            <strong>{item.name}</strong>
+            <small role="status">{item.status}{item.installed && plugins.componentSnapshot
+              ? ' · v' + plugins.componentSnapshot.version : ''}</small>
+            <small>{item.description}</small>
+            {item.error && <small className="error" role="alert">{item.error}</small>}
+            {item.installed && <div className="component-toggles">
+              {item.id === 'images' ? (['png', 'jpg'] as const).map(format =>
+                <label key={format}><input type="checkbox" checked={plugins.preferences.formats.includes(format)}
+                  onChange={event => {
+                    const enabled = event.target.checked;
+                    plugins.update(state => toggleOfficial(state, item.id, enabled, format));
+                  }} /> {format.toUpperCase()}</label>)
+                : <label><input type="checkbox" checked={item.enabled} aria-label={'启用 ' + item.name}
+                  onChange={event => {
+                    const enabled = event.target.checked;
+                    plugins.update(state => toggleOfficial(state, item.id, enabled));
+                  }} /> 启用</label>}
+            </div>}
+          </div>
           {plugins.canManageComponents && <div className="component-actions">
-            {!item.installed && <button type="button" className="setting-action" disabled={operation !== null || item.downloading}
-              aria-label={'下载并安装 ' + item.label} onClick={() => onChange(item.id, 'install')}>
-              {item.downloading || operation?.id === item.id && operation.action === 'install' ? '正在下载…' : '下载并安装'}
+            {!item.installed && !item.operation && <button type="button" className="setting-action"
+              aria-label={(item.pending || item.error ? '重试安装 ' : '下载并安装 ') + item.name}
+              onClick={() => onChange(item.id, 'install')}>
+              {item.pending || item.error ? '重试安装' : '下载并安装'}
             </button>}
-            {item.installed && item.format !== 'jpg' &&
-              <button type="button" className="setting-action" disabled={operation !== null}
-                aria-label={'卸载 ' + item.name} onClick={() => onChange(item.id, 'uninstall')}>
-                {operation?.id === item.id && operation.action === 'uninstall' ? '正在卸载…' : '卸载'}
-              </button>}
+            {!item.installed && item.operation?.action === 'install' &&
+              <button type="button" className="setting-action" aria-label={'取消安装 ' + item.name}
+                onClick={() => onChange(item.id, 'cancel')}>取消安装</button>}
+            {item.installed && <button type="button" className="setting-action" disabled={!!item.operation}
+              aria-label={'卸载 ' + item.name} onClick={() => onChange(item.id, 'uninstall')}>卸载</button>}
           </div>}
         </div>)}
       </fieldset>;
     })}
-    {plugins.extensionError && <p className="error" role="alert">{plugins.extensionError}</p>}
+    {(plugins.componentSnapshot?.startup_error || plugins.extensionError) && <p className="error" role="alert">
+      {plugins.componentSnapshot?.startup_error ?? plugins.extensionError}
+    </p>}
   </>;
 }
 
@@ -376,15 +374,13 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
   const [repositoryPlugins, setRepositoryPlugins] = useState<RepositoryPlugin[]>();
   const [repositoryLoading, setRepositoryLoading] = useState(false);
   const [repositoryError, setRepositoryError] = useState('');
-  const [componentOperation, setComponentOperation] = useState<OfficialOperation | null>(null);
-  const [componentFeedback, setComponentFeedback] = useState<{ message: string; error?: boolean }>();
+  const [componentError, setComponentError] = useState('');
   const [tab, setTab] = useState(initialTab);
   const [filter, setFilter] = useState<PluginFilter>({ query: pluginQuery, category: 'all', state: 'all' });
   const confirmation = useConfirmation();
   useEffect(() => { dialog.current?.showModal(); }, []);
 
   async function changeOfficial(id: Component, action: OfficialAction) {
-    if (componentOperation) return;
     const name = OFFICIAL_COMPONENTS.find(component => component.id === id)?.name ?? id;
     if (action === 'uninstall' && !await confirmation.confirm({
       title: '卸载组件',
@@ -392,16 +388,12 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
       confirmLabel: '卸载',
       variant: 'danger',
     })) return;
-    const label = action === 'install' ? '安装' : '卸载';
-    setComponentFeedback(undefined);
-    setComponentOperation({ id, action });
+    const label = action === 'cancel' ? '取消安装' : action === 'install' ? '安装' : '卸载';
+    setComponentError('');
     try {
       await plugins.changeComponent(id, action);
-      setComponentFeedback({ message: `已${label} ${name}。` });
     } catch (reason) {
-      setComponentFeedback({ message: errorMessage(reason, `无法${label} ${name}。`), error: true });
-    } finally {
-      setComponentOperation(null);
+      setComponentError(errorMessage(reason, `无法${label} ${name}。`));
     }
   }
 
@@ -551,26 +543,36 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
 
   const selectedTheme = [DARK_THEME, ...plugins.themes].some(theme => theme.id === plugins.preferences.theme)
     ? plugins.preferences.theme : 'core.light';
+  const catalogThemes = new Map(repositoryPlugins?.filter(item => item.kind === 'theme').map(item => [item.id, item]));
+  const catalogCommands = new Map(repositoryPlugins?.filter(item => item.kind === 'command').map(item => [item.id, item]));
   const visibleThemes = plugins.preferences.packages.filter(item =>
     (filter.category === 'all' || filter.category === 'appearance') &&
     (filter.state === 'all' || filter.state === (plugins.preferences.disabledThemes.includes(item.manifest.id) ? 'disabled' : 'enabled')) &&
-    matchesComponent(filter.query, item.manifest.name, item.manifest.id, '主题 theme'));
+    matchesComponent(filter.query, item.manifest.name, item.manifest.id,
+      catalogThemes.get(item.manifest.id)?.description ?? '', '主题 theme'));
   const visibleScripts = scripts.records.filter(record =>
     (filter.category === 'all' || filter.category === 'command') &&
     (filter.state === 'all' || filter.state === (record.enabled ? 'enabled' : 'disabled')) &&
-    matchesComponent(filter.query, record.current.manifest.name, record.current.manifest.id, ...record.current.manifest.contributes));
-  const visibleRepositoryPlugins = repositoryPlugins?.flatMap(item => {
-    const script = scripts.records.find(record => record.current.manifest.id === item.id);
-    const theme = plugins.preferences.packages.find(pkg => pkg.manifest.id === item.id);
-    const installed = item.kind === 'command' ? script?.current.manifest.version : theme?.manifest.version;
-    const enabled = item.kind === 'command' ? script?.enabled : theme && !plugins.preferences.disabledThemes.includes(item.id);
-    const state: ExtensionState = !installed ? 'missing' : enabled ? 'enabled' : 'disabled';
-    const category = item.kind === 'command' ? 'command' : 'appearance';
-    return (filter.category === 'all' || filter.category === category) &&
-      (filter.state === 'all' || filter.state === state) &&
-      matchesComponent(filter.query, item.name, item.description, item.id)
-      ? [{ ...item, installed, state, available: !installed || isNewerVersion(item.version, installed) }] : [];
+    matchesComponent(filter.query, record.current.manifest.name, record.current.manifest.id,
+      catalogCommands.get(record.current.manifest.id)?.description ?? '', ...record.current.manifest.contributes));
+  const visibleRepositoryPlugins = repositoryPlugins?.filter(item => {
+    const installed = item.kind === 'command'
+      ? scripts.records.some(record => record.current.manifest.id === item.id)
+      : plugins.preferences.packages.some(pkg => pkg.manifest.id === item.id);
+    return !installed &&
+      (filter.category === 'all' || filter.category === (item.kind === 'command' ? 'command' : 'appearance')) &&
+      (filter.state === 'all' || filter.state === 'missing') &&
+      matchesComponent(filter.query, item.name, item.description, item.id);
   });
+
+  function updateRepositoryPlugin(candidate: RepositoryPlugin | undefined, localVersion: string) {
+    return candidate && isNewerVersion(candidate.version, localVersion) &&
+      <button type="button" className="setting-action" disabled={packageBusy || repositoryLoading}
+        aria-label={`下载并更新 ${candidate.name}`} onClick={() => void installRepositoryPlugin(candidate)}>
+        下载并更新
+      </button>;
+  }
+
   return <>
   <dialog className="settings-modal" ref={dialog} aria-labelledby="settings-title" onClose={onClose}>
     <div className="modal-head"><h2 id="settings-title">设置</h2>
@@ -631,10 +633,8 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
           {(['enabled', 'disabled', 'missing'] as const).map(state => <option key={state} value={state}>{EXTENSION_STATE_LABELS[state]}</option>)}
         </select>
       </div>
-      {componentFeedback && <p role={componentFeedback.error ? 'alert' : 'status'} className={componentFeedback.error ? 'error' : undefined}>
-        {componentFeedback.message}
-      </p>}
-      <Components plugins={plugins} filter={filter} operation={componentOperation}
+      {componentError && <p role="alert" className="error">{componentError}</p>}
+      <Components plugins={plugins} filter={filter}
         onChange={(id, action) => void changeOfficial(id, action)} />
       {desktop && <div className="repository-plugins">
         <div className="setting-field">
@@ -645,33 +645,46 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
           </button>
         </div>
         {repositoryError && <div className="error" role="alert">{repositoryError}</div>}
-        {visibleRepositoryPlugins?.length === 0 && !repositoryLoading && !repositoryError &&
+        {visibleRepositoryPlugins?.length === 0 && visibleThemes.length === 0 && visibleScripts.length === 0 &&
+          !repositoryLoading && !repositoryError &&
           <p role="status">没有符合筛选条件的插件。</p>}
         {visibleRepositoryPlugins?.map(item => <div className="script-plugin" key={item.id}>
           <strong>{item.name}</strong>
-          <small>{item.kind === 'command' ? '命令' : '主题'} · v{item.version} · {EXTENSION_STATE_LABELS[item.state]}</small>
+          <small>{item.kind === 'command' ? '命令' : '主题'} · 未安装 · GitHub v{item.version}</small>
           <small>{item.description}</small>
-          {item.available && <button type="button" className="setting-action" disabled={packageBusy || repositoryLoading}
-            aria-label={`下载并${item.installed ? '更新' : '安装'} ${item.name}`} onClick={() => void installRepositoryPlugin(item)}>
-            {item.installed ? '下载并更新' : '下载并安装'}
-          </button>}
+          <div className="component-actions">
+            <button type="button" className="setting-action" disabled={packageBusy || repositoryLoading}
+              aria-label={`下载并安装 ${item.name}`} onClick={() => void installRepositoryPlugin(item)}>下载并安装</button>
+          </div>
         </div>)}
       </div>}
-      {visibleThemes.length > 0 && <h3>本地主题</h3>}
-      {visibleThemes.map(item => <div className="plugin-row" key={item.manifest.id}>
-        <label><input type="checkbox" checked={!plugins.preferences.disabledThemes.includes(item.manifest.id)}
-          onChange={event => toggleTheme(item.manifest.id, event.target.checked)} /> {item.manifest.name}</label>
-        <small>v{item.manifest.version} · 本地主题</small>
-        <button type="button" onClick={() => removeTheme(item.manifest.id)}>卸载</button>
-      </div>)}
-      {visibleScripts.length > 0 && <h3>本地命令</h3>}
+      {visibleThemes.map(item => {
+        const { id, name, version } = item.manifest;
+        const candidate = catalogThemes.get(id);
+        const enabled = !plugins.preferences.disabledThemes.includes(id);
+        return <div className="script-plugin" key={id}>
+          <strong>{name}</strong>
+          <small>主题 · 已安装 v{version} · {enabled ? '已启用' : '已停用'}
+            {candidate ? ' · GitHub v' + candidate.version : ''}</small>
+          {candidate && <small>{candidate.description}</small>}
+          <div className="dialog-actions">
+            <label><input type="checkbox" checked={enabled} aria-label={'启用 ' + name}
+              onChange={event => toggleTheme(id, event.target.checked)} /> 启用</label>
+            {updateRepositoryPlugin(candidate, version)}
+            <button type="button" className="setting-action" disabled={packageBusy} onClick={() => removeTheme(id)}>卸载</button>
+          </div>
+        </div>;
+      })}
       {scripts.error && <p role="alert" className="error">{scripts.error}</p>}
       {visibleScripts.map(record => {
         const { id, name, version } = record.current.manifest;
+        const candidate = catalogCommands.get(id);
         const permissions = permissionDescriptions(record.current);
         return <div className="script-plugin" key={id}>
           <strong>{name}</strong>
-          <small>{id} · v{version} · 本地文件 · 已安装 · {record.enabled ? '已启用' : '已停用'}</small>
+          <small>命令 · 已安装 v{version} · {record.enabled ? '已启用' : '已停用'}
+            {candidate ? ' · GitHub v' + candidate.version : ''}</small>
+          {candidate && <small>{candidate.description}</small>}
           <small>{permissions.length ? permissions.join('、') : '无文档权限'}</small>
           <small>点击命令可直接运行。文档变更会先列出建议供你审阅。</small>
           <div className="plugin-command-actions" aria-label={name + ' 命令'}>
@@ -684,6 +697,7 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
             })}
           </div>
           <div className="dialog-actions">
+            {updateRepositoryPlugin(candidate, version)}
             <button type="button" className="setting-action" disabled={packageBusy} onClick={() => void changeScript(record, 'toggle')}>
               {record.enabled ? '停用' : '启用'}
             </button>

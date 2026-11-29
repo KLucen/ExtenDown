@@ -137,16 +137,15 @@ dialog::backdrop { background: #14221c55; }
 .plugin-filters input { flex: 1 1 12rem; min-width: 0; }
 .plugin-filters :is(input, select) { padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); }
 .component-choice { display: flex; justify-content: space-between; gap: 12px; align-items: start; }
-.component-choice > label { display: flex; gap: 8px; align-items: start; }
+.component-details { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.component-toggles { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.component-toggles label { display: flex; gap: 4px; align-items: center; }
 .component-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
 .component-actions button { flex-shrink: 0; }
 .repository-plugins { display: grid; gap: 6px; padding-block: 8px; }
-.component-choice input { margin-top: 5px; accent-color: var(--accent); }
+.component-choice input { accent-color: var(--accent); }
 .component-choice strong { font-weight: 600; }
-.component-choice small:last-child { display: block; }
 .extension-hints { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-block-end: 12px; }
-.plugin-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
-.plugin-row > span, .plugin-row > label { overflow: hidden; text-overflow: ellipsis; }
 .script-plugin { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .script-plugin .setting-action { padding-block: 3px; }
 .plugin-command-actions { display: flex; flex-wrap: wrap; gap: 6px; }

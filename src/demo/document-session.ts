@@ -8,6 +8,7 @@ import { decodeMarkdownBytes, encodeMarkdownBytes } from '../core/markdown-sourc
 import type { MarkdownSourceFormat } from '../core/markdown-source';
 import type { SourceSelection, SourceSurfaceHandle } from '../renderer/source-surface';
 import { useConfirmation } from './confirmation-dialog';
+import { markdownAnchorLine } from './workspace-links';
 
 interface NativeDocument {
   documentId: string;
@@ -30,6 +31,7 @@ export interface DocumentView extends Omit<NativeDocument, 'documentId'> {
 export interface RecentDocument { id: string; name: string; path: string }
 export interface RecoveryDraft { id: string; name: string; path: string | null }
 export interface WorkspaceLocation { documentId: string; line: number }
+interface WorkspaceDocumentLink { workspaceId: string; relative: string; source: string | null }
 export type WorkspaceDiskStatus = 'unchanged' | 'changed' | 'missing';
 export type UniformLineEnding = 'lf' | 'crlf';
 type CloseChoice = 'keep' | 'discard';
@@ -46,7 +48,8 @@ const ERRORS: Record<string, string> = {
   'revision-conflict': '当前修订已变更，请重新载入文档。',
   'path-already-open': '目标文件已在另一个窗口打开。',
   'invalid-utf8': '文档需要使用 UTF-8 编码。',
-  'file-too-large': '文件超过支持的大小。',
+  'file-too-large': '文件超过 2 MiB 上限。编辑后可保留草稿，缩短正文或改用 LF 后再保存。',
+  'draft-too-large': '恢复草稿超过 2 MiB。请缩短正文后再保留草稿。',
   'mixed-line-endings-read-only': '混合换行文档为只读。',
   'invalid-line-ending': '请选择 LF 或 CRLF 换行格式。',
   'line-endings-not-mixed': '当前文档已使用统一的换行格式。',
@@ -71,6 +74,8 @@ const ERRORS: Record<string, string> = {
   'workspace-trash-failed': '无法移到系统回收站。',
   'workspace-reveal-failed': '无法在系统文件管理器中显示目标。',
   'workspace-too-many-links': '链接数量或长度超出检查范围。',
+  'workspace-scan-cancelled': '工作区扫描已停止，请刷新后重试。',
+  'link-open-failed': '无法在系统浏览器打开此链接。',
 };
 
 export function errorMessage(error: unknown, fallback: string): string {
@@ -116,12 +121,14 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
   const [recent, setRecent] = useState<RecentDocument[]>([]);
   const [drafts, setDrafts] = useState<RecoveryDraft[]>([]);
   const [workspaceLocation, setWorkspaceLocation] = useState<WorkspaceLocation | null>(null);
+  const [workspaceImageScope, setWorkspaceImageScope] = useState<string | null>(null);
   const { confirm, dialog: documentConfirmation } = useConfirmation();
   const operation = useRef(false);
   const editVersion = useRef(0);
   const keyCounter = useRef(0);
   const draftWork = useRef<Promise<unknown>>(Promise.resolve());
   const dirtyDraft = useRef<string | null>(null);
+  const draftWaiting = useRef<{ documentId: string; started: number } | null>(null);
   const lastDiskStatus = useRef<WorkspaceDiskStatus>('unchanged');
   const startup = useRef<Promise<NativeDocument> | null>(null);
   const protection = useRef({ dirty: false, saving: false });
@@ -265,19 +272,26 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
   }, [closeWindow, desktop, surface]);
 
   useEffect(() => {
-    if (!desktop || !view.documentId) return;
+    if (!desktop || !view.documentId) {
+      draftWaiting.current = null;
+      return;
+    }
     const documentId = view.documentId;
+    if (!dirty || draftWaiting.current?.documentId !== documentId) draftWaiting.current = null;
     if (!dirty && dirtyDraft.current !== documentId) return;
     dirtyDraft.current = dirty ? documentId : null;
+    const started = draftWaiting.current?.started ?? Date.now();
+    draftWaiting.current = { documentId, started };
     const timer = window.setTimeout(() => {
       if (operation.current) return;
+      draftWaiting.current = null;
       const command = dirty ? 'write_markdown_draft' : 'clear_markdown_draft';
       draftWork.current = draftWork.current.then(() => invoke(command, {
         documentId, source, revision: view.revision,
       })).catch(reason => {
         setError(errorMessage(reason, '无法更新恢复草稿。'));
       });
-    }, 450);
+    }, Math.max(0, Math.min(450, started + 3000 - Date.now())));
     return () => window.clearTimeout(timer);
   }, [desktop, view.documentId, view.path, view.revision, source, dirty, pending]);
 
@@ -396,6 +410,23 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
     }
   }
 
+  async function openPreviewLink(reference: string) {
+    if (/^https:\/\//iu.test(reference)) {
+      await perform(() => invoke('open_external_document_link', { reference }), '无法打开链接。');
+      return;
+    }
+    const documentId = view.documentId;
+    if (!documentId || !view.path) return;
+    const hash = reference.indexOf('#');
+    const fragment = hash === -1 ? '' : reference.slice(hash + 1);
+    const link = await perform(async () => {
+      const target = await invoke<WorkspaceDocumentLink>('workspace_resolve_document_link', { documentId, reference });
+      const line = fragment && target.source !== null ? markdownAnchorLine(target.source, fragment) : undefined;
+      return { ...target, line };
+    }, '无法解析工作区链接。');
+    if (link) await openWorkspaceFile(link.workspaceId, link.relative, false, link.line);
+  }
+
   function renameWorkspaceEntry(workspaceId: string, relative: string, name: string) {
     return perform(async () => {
       if (dirty && view.documentId) {
@@ -412,7 +443,7 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
     const documentId = view.documentId;
     if (!documentId || !view.path) return undefined;
     return (reference: string) => invoke<string | null>('read_document_image', { documentId, reference });
-  }, [view.documentId, view.path]);
+  }, [view.documentId, view.path, workspaceImageScope]);
 
   return {
     desktop, view, source, selection, setSelection, dirty, pending, notice, setNotice, error, setError, conflict, recent, drafts,
@@ -425,6 +456,7 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
       setCloseError('');
     },
     openWorkspaceFile, renameWorkspaceEntry, workspaceLocation, noteWorkspaceDiskStatus,
+    openPreviewLink, setWorkspaceImageScope,
     open: () => replace(() => invoke('open_markdown')),
     newDocument: () => replace(() => desktop ? invoke('new_markdown') : Promise.resolve({
       documentId: '', name: '未命名.md', path: null, source: '', format: localDocument('', '', 0).format, revision: 0,

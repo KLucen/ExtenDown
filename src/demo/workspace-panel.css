@@ -10,6 +10,9 @@
 .workspace-tabs { padding-block: 6px; border-block: 1px solid var(--line); }
 .workspace-tabs button[aria-pressed="true"] { color: var(--accent); font-weight: 650; background: var(--surface-muted); }
 .workspace-tree-controls { padding-top: 6px; }
+.workspace-document-controls, .workspace-page-controls { align-items: center; justify-content: space-between; }
+.workspace-document-controls .workspace-empty { padding-inline: 2px; }
+.workspace-page-controls { border-top: 1px solid var(--line); color: var(--text-muted); font-size: .86rem; }
 .workspace-path { display: flex; align-items: center; flex-wrap: wrap; column-gap: 2px; padding: 3px 10px 7px; font-size: .85rem; color: var(--text-muted); }
 .workspace-path > span { display: inline-flex; align-items: center; column-gap: 2px; min-width: 0; max-width: 100%; }
 .workspace-path button { padding: 2px 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }

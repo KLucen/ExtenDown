@@ -1,6 +1,6 @@
 [package]
 name = "extendown"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 rust-version = "1.90"
 publish = false
@@ -16,6 +16,7 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["native-t
 semver = "1.0.28"
 sha2 = "0.10.9"
 flate2 = "=1.1.10"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 uuid = { version = "1.29.0", features = ["v4"] }
 base64 = "0.22.1"
 percent-encoding = "2.3.2"

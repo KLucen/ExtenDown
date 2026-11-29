@@ -303,13 +303,7 @@ pub fn encode(source: &str, format: MarkdownFormat) -> CommandResult<Vec<u8>> {
     if source.len() as u64 > MAX_DOCUMENT_BYTES {
         return Err("file-too-large");
     }
-    let normalized = editor_source(source);
-    let converted = match format.line_ending {
-        LineEnding::Cr => normalized.replace('\n', "\r"),
-        LineEnding::Crlf => normalized.replace('\n', "\r\n"),
-        LineEnding::None | LineEnding::Lf => normalized,
-        LineEnding::Mixed => return Err("mixed-line-endings-read-only"),
-    };
+    let (converted, _) = serialize_draft(source, format)?;
     encode_verbatim(&converted, format.bom_byte_length == 3)
 }
 
@@ -317,7 +311,18 @@ pub fn serialize_draft(
     source: &str,
     format: MarkdownFormat,
 ) -> CommandResult<(String, MarkdownFormat)> {
-    decode(&encode(source, format)?)
+    if source.contains('\0') {
+        return Err("invalid-source");
+    }
+    let normalized = editor_source(source);
+    let converted = match format.line_ending {
+        LineEnding::Cr => normalized.replace('\n', "\r"),
+        LineEnding::Crlf => normalized.replace('\n', "\r\n"),
+        LineEnding::None | LineEnding::Lf => normalized,
+        LineEnding::Mixed => return Err("mixed-line-endings-read-only"),
+    };
+    let format = detect_format(&converted, format.bom_byte_length == 3);
+    Ok((converted, format))
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {

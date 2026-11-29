@@ -5,11 +5,12 @@ use crate::document::{
 use crate::{draft_dir, lock_store, open_canonical_path, recovery};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use uuid::Uuid;
 
@@ -18,8 +19,10 @@ pub struct Workspaces(Mutex<HashMap<String, Root>>);
 
 impl Workspaces {
     pub fn remove(&self, window: &str) {
-        if let Ok(mut rooms) = self.0.lock() {
-            rooms.remove(window);
+        if let Ok(mut roots) = self.0.lock() {
+            if let Some(root) = roots.remove(window) {
+                root.cancel_scan(None);
+            }
         }
     }
 }
@@ -28,6 +31,7 @@ impl Workspaces {
 struct Root {
     id: String,
     path: PathBuf,
+    scan: Arc<Mutex<Option<Arc<ScanSession>>>>,
 }
 
 #[derive(Serialize)]
@@ -100,6 +104,47 @@ fn relative_path(value: &str) -> CommandResult<PathBuf> {
 }
 
 impl Root {
+    fn new(id: String, path: PathBuf) -> Self {
+        Self {
+            id,
+            path,
+            scan: Arc::default(),
+        }
+    }
+
+    fn cancel_scan(&self, id: Option<Uuid>) {
+        if let Ok(mut active) = self.scan.lock() {
+            if active
+                .as_ref()
+                .is_some_and(|scan| id.is_none_or(|id| scan.id == id))
+            {
+                if let Some(scan) = active.take() {
+                    scan.cancelled.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn document_scan(&self, id: Option<Uuid>) -> CommandResult<Arc<ScanSession>> {
+        let mut active = self.scan.lock().map_err(|_| "state-failed")?;
+        if let Some(id) = id {
+            return active
+                .as_ref()
+                .filter(|scan| scan.id == id)
+                .cloned()
+                .ok_or("workspace-scan-cancelled");
+        }
+        let scan = Arc::new(ScanSession {
+            id: Uuid::new_v4(),
+            cancelled: AtomicBool::new(false),
+            scanner: Mutex::new(DocumentScan::new(MAX_WORKSPACE_SCAN_ENTRIES)),
+        });
+        if let Some(previous) = active.replace(scan.clone()) {
+            previous.cancelled.store(true, Ordering::Relaxed);
+        }
+        Ok(scan)
+    }
+
     fn ensure_available(&self) -> CommandResult<()> {
         if self.path.canonicalize().ok().as_ref() != Some(&self.path) || !self.path.is_dir() {
             return Err("workspace-unavailable");
@@ -134,18 +179,23 @@ impl Root {
     }
 }
 
-fn workspace(window: &WebviewWindow, id: &str) -> CommandResult<Root> {
+fn selected_root(window: &WebviewWindow, id: Option<&str>) -> CommandResult<Root> {
     let state = window.state::<Workspaces>();
-    let this = state
+    let root = state
         .0
         .lock()
         .map_err(|_| "state-failed")?
         .get(window.label())
-        .filter(|root| root.id == id)
+        .filter(|root| id.is_none_or(|id| root.id == id))
         .cloned()
         .ok_or("workspace-not-selected")?;
-    this.ensure_available()?;
-    Ok(this)
+    Ok(root)
+}
+
+fn workspace(window: &WebviewWindow, id: &str) -> CommandResult<Root> {
+    let root = selected_root(window, Some(id))?;
+    root.ensure_available()?;
+    Ok(root)
 }
 
 #[tauri::command]
@@ -161,10 +211,7 @@ pub async fn choose_workspace(window: WebviewWindow) -> CommandResult<Option<Roo
         .path()
         .canonicalize()
         .map_err(|_| "workspace-unavailable")?;
-    let root = Root {
-        id: Uuid::new_v4().to_string(),
-        path,
-    };
+    let root = Root::new(Uuid::new_v4().to_string(), path);
     root.ensure_available()?;
     let selected = RootView {
         id: root.id.clone(),
@@ -175,12 +222,15 @@ pub async fn choose_workspace(window: WebviewWindow) -> CommandResult<Option<Roo
             .unwrap_or_else(|| display_path(&root.path)),
         path: display_path(&root.path),
     };
-    window
+    let previous = window
         .state::<Workspaces>()
         .0
         .lock()
         .map_err(|_| "state-failed")?
         .insert(window.label().into(), root);
+    if let Some(previous) = previous {
+        previous.cancel_scan(None);
+    }
     Ok(Some(selected))
 }
 
@@ -192,7 +242,9 @@ pub fn close_workspace(window: WebviewWindow, workspace_id: String) -> CommandRe
         .get(window.label())
         .is_some_and(|root| root.id == workspace_id)
     {
-        roots.remove(window.label());
+        if let Some(root) = roots.remove(window.label()) {
+            root.cancel_scan(None);
+        }
     }
     Ok(())
 }
@@ -207,56 +259,61 @@ pub struct Entry {
     linked: bool,
 }
 
-fn entries(root: &Root, parent: &Path, canonical: &Path) -> CommandResult<DirectoryListing> {
+fn directory_entry(root: &Root, parent: &Path, entry: fs::DirEntry) -> Option<Entry> {
+    let name = entry.file_name().into_string().ok()?;
+    if !valid_component(&name) {
+        return None;
+    }
+    let relative = parent.join(&name);
+    let kind = entry.file_type().ok()?;
+    let linked = kind.is_symlink()
+        || (cfg!(windows)
+            && entry
+                .metadata()
+                .is_ok_and(|metadata| linked_entry(&metadata)));
+    let (directory, document) = if linked {
+        let target = root.resolve(&relative).ok()?;
+        (
+            target.is_dir(),
+            target.is_file() && supported_path(&relative) && supported_path(&target),
+        )
+    } else {
+        if !kind.is_dir() && !kind.is_file() {
+            return None;
+        }
+        (kind.is_dir(), kind.is_file() && supported_path(&relative))
+    };
+    Some(Entry {
+        name,
+        path: relative_string(&relative)?,
+        directory,
+        document,
+        linked,
+    })
+}
+
+fn entries(
+    root: &Root,
+    parent: &Path,
+    canonical: &Path,
+    limit: usize,
+) -> CommandResult<DirectoryListing> {
     let listing = fs::read_dir(canonical).map_err(|_| "workspace-read-failed")?;
     let mut entries = Vec::new();
     let mut limited = false;
     let mut scanned = 0;
     for entry in listing {
-        if scanned == MAX_DIRECTORY_ENTRIES {
+        if scanned == limit {
             limited = true;
             break;
         }
         scanned += 1;
-        let Ok(entry) = entry else { continue };
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !valid_component(&name) {
-            continue;
+        if let Some(entry) = entry
+            .ok()
+            .and_then(|entry| directory_entry(root, parent, entry))
+        {
+            entries.push(entry);
         }
-        let relative = parent.join(&name);
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let linked = kind.is_symlink()
-            || entry
-                .metadata()
-                .is_ok_and(|metadata| linked_entry(&metadata));
-        let (directory, document) = if linked {
-            let Ok(target) = root.resolve(&relative) else {
-                continue;
-            };
-            (
-                target.is_dir(),
-                target.is_file() && supported_path(&relative) && supported_path(&target),
-            )
-        } else {
-            if !kind.is_dir() && !kind.is_file() {
-                continue;
-            }
-            (kind.is_dir(), kind.is_file() && supported_path(&relative))
-        };
-        let Some(path) = relative_string(&relative) else {
-            continue;
-        };
-        entries.push(Entry {
-            name,
-            path,
-            directory,
-            document,
-            linked,
-        });
     }
     entries.sort_by_cached_key(|entry| {
         (
@@ -265,7 +322,11 @@ fn entries(root: &Root, parent: &Path, canonical: &Path) -> CommandResult<Direct
             entry.name.clone(),
         )
     });
-    Ok(DirectoryListing { entries, limited })
+    Ok(DirectoryListing {
+        entries,
+        limited,
+        scanned,
+    })
 }
 
 fn linked_entry(metadata: &fs::Metadata) -> bool {
@@ -283,9 +344,13 @@ pub async fn workspace_list(
     relative: String,
 ) -> CommandResult<DirectoryListing> {
     let root = workspace(&window, &workspace_id)?;
-    let relative = relative_path(&relative)?;
-    let canonical = root.resolve(&relative)?;
-    entries(&root, &relative, &canonical)
+    tauri::async_runtime::spawn_blocking(move || {
+        let relative = relative_path(&relative)?;
+        let canonical = root.resolve(&relative)?;
+        entries(&root, &relative, &canonical, MAX_DIRECTORY_ENTRIES)
+    })
+    .await
+    .map_err(|_| "workspace-read-failed")?
 }
 
 #[derive(Clone, Serialize)]
@@ -586,84 +651,189 @@ const MAX_SEARCH_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SEARCH_RESULTS: usize = 200;
 const MAX_DIRECTORY_ENTRIES: usize = 10_000;
 const MAX_WORKSPACE_DOCUMENTS: usize = 20_000;
+const MAX_WORKSPACE_SCAN_ENTRIES: usize = 50_000;
+const SCAN_BATCH_WORK: usize = 512;
+const SCAN_BATCH_DOCUMENTS: usize = 100;
 
 #[derive(Serialize)]
 pub struct DirectoryListing {
     entries: Vec<Entry>,
     limited: bool,
+    #[serde(skip)]
+    scanned: usize,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DocumentListing {
     entries: Vec<Entry>,
     limited: bool,
     skipped: usize,
+    scan_id: Option<String>,
 }
 
-fn documents(root: &Root) -> CommandResult<DocumentListing> {
-    let mut queue = vec![PathBuf::new()];
-    let mut visited = HashSet::new();
-    let mut documents = Vec::new();
-    let mut limited = false;
-    let mut skipped = 0;
+struct ScanSession {
+    id: Uuid,
+    cancelled: AtomicBool,
+    scanner: Mutex<DocumentScan>,
+}
 
-    'directories: while let Some(directory) = queue.pop() {
-        let listing = root.resolve(&directory).and_then(|canonical| {
-            if !visited.insert(canonical.clone()) {
-                return Ok(None);
-            }
-            entries(root, &directory, &canonical).map(Some)
-        });
-        let Some(listing) = (match listing {
-            Ok(listing) => listing,
-            Err(error) if directory.as_os_str().is_empty() => return Err(error),
-            Err(_) => {
-                skipped += 1;
-                None
-            }
-        }) else {
-            continue;
-        };
-        limited |= listing.limited;
-        for entry in listing.entries {
-            if entry.directory {
-                if !entry.linked {
-                    if let Ok(path) = relative_path(&entry.path) {
-                        queue.push(path);
-                    } else {
-                        limited = true;
-                    }
-                }
-                continue;
-            }
-            if !entry.document {
-                continue;
-            }
-            if documents.len() >= MAX_WORKSPACE_DOCUMENTS {
-                limited = true;
-                break 'directories;
-            }
-            documents.push(entry);
+struct ScannedDirectory {
+    path: PathBuf,
+    listing: fs::ReadDir,
+    scanned: usize,
+}
+
+struct DocumentScan {
+    queue: VecDeque<PathBuf>,
+    visited: HashSet<PathBuf>,
+    current: Option<ScannedDirectory>,
+    remaining: usize,
+    found: usize,
+    limited: bool,
+    skipped: usize,
+}
+
+impl DocumentScan {
+    fn new(limit: usize) -> Self {
+        Self {
+            queue: VecDeque::from([PathBuf::new()]),
+            visited: HashSet::new(),
+            current: None,
+            remaining: limit,
+            found: 0,
+            limited: false,
+            skipped: 0,
         }
     }
 
-    documents.sort_by_cached_key(|entry| (entry.path.to_lowercase(), entry.path.clone()));
-    Ok(DocumentListing {
-        entries: documents,
-        limited,
-        skipped,
-    })
+    fn batch(
+        &mut self,
+        root: &Root,
+        scan_id: Uuid,
+        cancelled: &AtomicBool,
+        work_budget: usize,
+    ) -> CommandResult<DocumentListing> {
+        let mut entries = Vec::new();
+        for _ in 0..work_budget {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("workspace-scan-cancelled");
+            }
+            let Some(directory) = self.current.as_mut() else {
+                let Some(path) = self.queue.pop_front() else {
+                    break;
+                };
+                let listing = root.resolve(&path).and_then(|canonical| {
+                    if !self.visited.insert(canonical.clone()) {
+                        return Ok(None);
+                    }
+                    fs::read_dir(canonical)
+                        .map(Some)
+                        .map_err(|_| "workspace-read-failed")
+                });
+                match listing {
+                    Ok(Some(listing)) => {
+                        self.current = Some(ScannedDirectory {
+                            path,
+                            listing,
+                            scanned: 0,
+                        })
+                    }
+                    Ok(None) => (),
+                    Err(error) if path.as_os_str().is_empty() => return Err(error),
+                    Err(_) => self.skipped += 1,
+                }
+                continue;
+            };
+            let Some(entry) = directory.listing.next() else {
+                self.current = None;
+                continue;
+            };
+            if self.remaining == 0 || self.found == MAX_WORKSPACE_DOCUMENTS {
+                self.limited = true;
+                self.current = None;
+                self.queue.clear();
+                break;
+            }
+            self.remaining -= 1;
+            if directory.scanned == MAX_DIRECTORY_ENTRIES {
+                self.limited = true;
+                self.current = None;
+                continue;
+            }
+            directory.scanned += 1;
+            let Some(entry) = entry
+                .ok()
+                .and_then(|entry| directory_entry(root, &directory.path, entry))
+            else {
+                continue;
+            };
+            if entry.directory {
+                if !entry.linked {
+                    if let Ok(path) = relative_path(&entry.path) {
+                        self.queue.push_back(path);
+                    } else {
+                        self.limited = true;
+                    }
+                }
+            } else if entry.document {
+                self.found += 1;
+                entries.push(entry);
+                if entries.len() == SCAN_BATCH_DOCUMENTS {
+                    break;
+                }
+            }
+        }
+        entries.sort_by_cached_key(|entry| (entry.path.to_lowercase(), entry.path.clone()));
+        let has_more = self.current.is_some() || !self.queue.is_empty();
+        Ok(DocumentListing {
+            entries,
+            limited: self.limited,
+            skipped: self.skipped,
+            scan_id: has_more.then(|| scan_id.to_string()),
+        })
+    }
 }
 
 #[tauri::command]
 pub async fn workspace_documents(
     window: WebviewWindow,
     workspace_id: String,
+    scan_id: Option<String>,
 ) -> CommandResult<DocumentListing> {
     let root = workspace(&window, &workspace_id)?;
-    tauri::async_runtime::spawn_blocking(move || documents(&root))
-        .await
-        .map_err(|_| "workspace-read-failed")?
+    let id = scan_id
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| "workspace-scan-cancelled")?;
+    let scan = root.document_scan(id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let batch = scan.scanner.lock().map_err(|_| "state-failed")?.batch(
+            &root,
+            scan.id,
+            &scan.cancelled,
+            SCAN_BATCH_WORK,
+        );
+        if batch.as_ref().map_or(true, |batch| batch.scan_id.is_none()) {
+            root.cancel_scan(Some(scan.id));
+        }
+        batch
+    })
+    .await
+    .map_err(|_| "workspace-read-failed")?
+}
+
+#[tauri::command]
+pub fn workspace_cancel_documents(
+    window: WebviewWindow,
+    workspace_id: String,
+    scan_id: String,
+) -> CommandResult<()> {
+    let root = selected_root(&window, Some(&workspace_id))?;
+    let id = Uuid::parse_str(&scan_id).map_err(|_| "workspace-scan-cancelled")?;
+    root.cancel_scan(Some(id));
+    Ok(())
 }
 
 fn search(root: &Root, query: &str, in_contents: bool) -> CommandResult<SearchResults> {
@@ -685,20 +855,22 @@ fn search(root: &Root, query: &str, in_contents: bool) -> CommandResult<SearchRe
         let Some(canonical) = canonical.ok().filter(|path| visited.insert(path.clone())) else {
             continue;
         };
-        let Ok(files) = entries(root, &directory, &canonical) else {
+        let Ok(files) = entries(
+            root,
+            &directory,
+            &canonical,
+            MAX_DIRECTORY_ENTRIES.min(MAX_SEARCH_ENTRIES - count),
+        ) else {
             result.skipped += 1;
             continue;
         };
+        count += files.scanned;
         result.limited |= files.limited;
         for entry in files.entries {
-            if count >= MAX_SEARCH_ENTRIES
-                || bytes >= MAX_SEARCH_BYTES
-                || result.hits.len() >= MAX_SEARCH_RESULTS
-            {
+            if bytes >= MAX_SEARCH_BYTES || result.hits.len() >= MAX_SEARCH_RESULTS {
                 result.limited = true;
                 return Ok(result);
             }
-            count += 1;
             if entry.directory {
                 if !entry.linked {
                     if let Ok(path) = relative_path(&entry.path) {
@@ -754,6 +926,10 @@ fn search(root: &Root, query: &str, in_contents: bool) -> CommandResult<SearchRe
                 });
             }
         }
+        if count == MAX_SEARCH_ENTRIES {
+            result.limited |= !queue.is_empty();
+            break;
+        }
     }
     Ok(result)
 }
@@ -786,6 +962,9 @@ pub struct CheckedLink {
 }
 
 fn link_path(root: &Root, document: &Path, reference: &str) -> CommandResult<PathBuf> {
+    if reference.len() > 8192 {
+        return Err("workspace-invalid-path");
+    }
     let decoded = percent_decode_str(reference)
         .decode_utf8()
         .map_err(|_| "workspace-invalid-path")?;
@@ -808,6 +987,87 @@ fn link_path(root: &Root, document: &Path, reference: &str) -> CommandResult<Pat
         }
     }
     root.resolve(&target)
+}
+
+fn reference_parts(reference: &str) -> (&str, Option<&str>) {
+    let reference = reference.trim();
+    let (before_fragment, fragment) = reference
+        .split_once('#')
+        .map_or((reference, None), |(path, fragment)| (path, Some(fragment)));
+    let path = before_fragment
+        .split_once('?')
+        .map_or(before_fragment, |(path, _)| path);
+    (path, fragment.filter(|fragment| !fragment.is_empty()))
+}
+
+pub fn workspace_image_path(
+    window: &WebviewWindow,
+    document: &Path,
+    reference: &str,
+) -> Option<CommandResult<PathBuf>> {
+    let root = selected_root(window, None).ok()?;
+    if !document.starts_with(&root.path) {
+        return None;
+    }
+    Some(root.ensure_available().and_then(|()| {
+        let (path, _) = reference_parts(reference);
+        link_path(&root, document, path)
+    }))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentLink {
+    workspace_id: String,
+    relative: String,
+    source: Option<String>,
+}
+
+#[tauri::command]
+pub async fn workspace_resolve_document_link(
+    window: WebviewWindow,
+    document_id: String,
+    reference: String,
+) -> CommandResult<DocumentLink> {
+    if reference.len() > 8192 {
+        return Err("workspace-invalid-path");
+    }
+    let root = selected_root(&window, None)?;
+    let document = lock_store(window.app_handle())?
+        .get_mut(window.label(), &document_id)?
+        .document
+        .path
+        .clone()
+        .ok_or("workspace-invalid-path")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        root.ensure_available()?;
+        let (reference, fragment) = reference_parts(&reference);
+        if reference.is_empty() {
+            return Err("workspace-invalid-path");
+        }
+        let path = link_path(&root, &document, reference)?;
+        if !path.is_file() || !supported_path(&path) {
+            return Err("unsupported-file-type");
+        }
+        let relative = path
+            .strip_prefix(&root.path)
+            .ok()
+            .and_then(relative_string)
+            .filter(|value| relative_path(value).is_ok())
+            .ok_or("workspace-invalid-path")?;
+        let source = fragment.and_then(|_| {
+            bounded_read(&path, MAX_DOCUMENT_BYTES)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        });
+        Ok(DocumentLink {
+            workspace_id: root.id,
+            relative,
+            source,
+        })
+    })
+    .await
+    .map_err(|_| "workspace-read-failed")?
 }
 
 #[tauri::command]
@@ -875,10 +1135,7 @@ mod tests {
     use super::*;
 
     fn root(path: &Path) -> Root {
-        Root {
-            path: path.canonicalize().unwrap(),
-            id: "test".into(),
-        }
+        Root::new("test".into(), path.canonicalize().unwrap())
     }
 
     #[test]
@@ -891,7 +1148,7 @@ mod tests {
             "\u{feff}# 标题\r\nabc\r命中",
         )
         .unwrap();
-        let listing = entries(&root, Path::new(""), &root.path).unwrap();
+        let listing = entries(&root, Path::new(""), &root.path, MAX_DIRECTORY_ENTRIES).unwrap();
         assert_eq!(listing.entries.len(), 1);
         assert_eq!(listing.entries[0].path, "notes");
         assert_eq!(
@@ -911,8 +1168,17 @@ mod tests {
         fs::write(root.path.join("docs/nested/plain.txt"), "text").unwrap();
         fs::write(root.path.join("docs/nested/image.png"), b"png").unwrap();
 
-        let listing = documents(&root).unwrap();
+        let mut scan = DocumentScan::new(MAX_WORKSPACE_SCAN_ENTRIES);
+        let listing = scan
+            .batch(
+                &root,
+                Uuid::new_v4(),
+                &AtomicBool::new(false),
+                SCAN_BATCH_WORK,
+            )
+            .unwrap();
         assert!(!listing.limited);
+        assert!(listing.scan_id.is_none());
         assert_eq!(listing.skipped, 0);
         assert_eq!(
             listing
@@ -931,6 +1197,78 @@ mod tests {
     }
 
     #[test]
+    fn recursive_scan_resumes_and_is_cancelled_by_its_own_cursor() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = root(folder.path());
+        fs::create_dir(root.path.join("notes")).unwrap();
+        for name in ["one.md", "notes/two.md", "notes/three.md"] {
+            fs::write(root.path.join(name), "# heading").unwrap();
+        }
+        let scan = root.document_scan(None).unwrap();
+        let mut seen = HashSet::new();
+        let mut calls = 0;
+        loop {
+            let page = scan
+                .scanner
+                .lock()
+                .unwrap()
+                .batch(&root, scan.id, &scan.cancelled, 2)
+                .unwrap();
+            calls += 1;
+            assert!(!page.limited);
+            for entry in page.entries {
+                assert!(seen.insert(entry.path));
+            }
+            let Some(cursor) = page.scan_id else { break };
+            assert_eq!(cursor, scan.id.to_string());
+            assert!(Arc::ptr_eq(
+                &scan,
+                &root.document_scan(Some(scan.id)).unwrap()
+            ));
+        }
+        assert!(calls > 1);
+        assert_eq!(seen.len(), 3);
+        root.cancel_scan(Some(Uuid::new_v4()));
+        assert!(!scan.cancelled.load(Ordering::Relaxed));
+        root.cancel_scan(Some(scan.id));
+        assert!(matches!(
+            root.document_scan(Some(scan.id)),
+            Err("workspace-scan-cancelled")
+        ));
+        assert!(matches!(
+            scan.scanner
+                .lock()
+                .unwrap()
+                .batch(&root, scan.id, &scan.cancelled, 2),
+            Err("workspace-scan-cancelled")
+        ));
+    }
+
+    #[test]
+    fn recursive_scan_counts_unsupported_and_nested_entries_toward_its_budget() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = root(folder.path());
+        for dirname in ["first", "second"] {
+            let directory = root.path.join(dirname);
+            fs::create_dir(&directory).unwrap();
+            for name in ["one.bin", "two.bin"] {
+                fs::write(directory.join(name), b"").unwrap();
+            }
+        }
+        let page = DocumentScan::new(4)
+            .batch(
+                &root,
+                Uuid::new_v4(),
+                &AtomicBool::new(false),
+                SCAN_BATCH_WORK,
+            )
+            .unwrap();
+        assert!(page.limited);
+        assert!(page.scan_id.is_none());
+        assert!(page.entries.is_empty());
+    }
+
+    #[test]
     fn validates_relative_paths_and_link_targets() {
         let folder = tempfile::tempdir().unwrap();
         let root = root(folder.path());
@@ -946,6 +1284,12 @@ mod tests {
         fs::write(root.path.join("引用 文件.md"), "# Title").unwrap();
         let document = root.path.join("notes/active.md");
         assert!(link_path(&root, &document, "../引用%20文件.md").is_ok());
+        fs::create_dir(root.path.join("assets")).unwrap();
+        let image = root.path.join("assets/local #.png");
+        fs::write(&image, b"image").unwrap();
+        let (reference, fragment) = reference_parts("../assets/local%20%23.png?raw=1#figure");
+        assert_eq!(fragment, Some("figure"));
+        assert_eq!(link_path(&root, &document, reference).unwrap(), image);
         assert_eq!(
             link_path(&root, &document, "../../outside.md").err(),
             Some("workspace-outside-root")
@@ -983,6 +1327,11 @@ mod tests {
             Some("workspace-outside-root")
         );
         assert!(root.mutable_entry(Path::new("external")).is_err());
+        fs::write(outside.path().join("outside.png"), b"image").unwrap();
+        assert_eq!(
+            link_path(&root, &root.path.join("example.md"), "external/outside.png"),
+            Err("workspace-outside-root")
+        );
         fs::remove_dir(path).unwrap();
         let target = folder.path().join("target");
         let alias = folder.path().join("alias");

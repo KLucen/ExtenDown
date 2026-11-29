@@ -1,15 +1,15 @@
 use flate2::read::GzDecoder;
+use futures_util::future::{AbortHandle, AbortRegistration, Abortable, try_join_all};
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tauri::async_runtime::Mutex;
 use tauri::utils::assets::{AssetKey, AssetsIter, CspHash};
 use tauri::{Assets, Context, Emitter, Manager, Runtime};
 
@@ -27,6 +27,8 @@ const REMOVE_ERROR: &str = "无法删除官方组件文件，请检查安装目�
 const PACKAGE_ERROR: &str = "官方组件文件未通过校验，请重试。";
 const UNMANAGED_ERROR: &str = "此版本的官方组件随应用提供。";
 const COMPONENTS_CHANGED: &str = "official-components-changed";
+
+type DownloadedAssets = Vec<(PathBuf, Vec<u8>)>;
 
 #[derive(Deserialize)]
 struct Inventory {
@@ -47,29 +49,105 @@ struct ComponentStore {
     inventory: Inventory,
     root: PathBuf,
     state: RwLock<ComponentState>,
-    installation: Arc<Mutex<()>>,
 }
 
 struct ComponentState {
     revision: u64,
     selected: BTreeSet<String>,
     installed: BTreeSet<String>,
+    queued: VecDeque<ComponentJob>,
+    active: Option<ActiveComponent>,
+    worker_running: bool,
+    errors: BTreeMap<String, &'static str>,
+    startup_error: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ComponentAction {
+    Install,
+    Uninstall,
+}
+
+struct ComponentJob {
+    id: String,
+    action: ComponentAction,
+    installer_selected: bool,
+}
+
+struct ActiveComponent {
+    job: ComponentJob,
+    abort: AbortHandle,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct ComponentOperation {
+    action: ComponentAction,
+    running: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ComponentSnapshot {
+    version: &'static str,
     revision: u64,
     installed: Vec<String>,
     pending: Vec<String>,
+    operations: BTreeMap<String, ComponentOperation>,
+    errors: BTreeMap<String, &'static str>,
+    startup_error: Option<&'static str>,
 }
 
 impl ComponentState {
+    fn is_running(&self, id: &str) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.job.id == id && !active.abort.is_aborted())
+    }
+
     fn snapshot(&self) -> ComponentSnapshot {
+        let mut operations = self
+            .queued
+            .iter()
+            .map(|job| {
+                (
+                    job.id.clone(),
+                    ComponentOperation {
+                        action: job.action,
+                        running: false,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        if let Some(active) = self
+            .active
+            .as_ref()
+            .filter(|active| !active.abort.is_aborted())
+        {
+            operations.insert(
+                active.job.id.clone(),
+                ComponentOperation {
+                    action: active.job.action,
+                    running: true,
+                },
+            );
+        }
         ComponentSnapshot {
+            version: env!("CARGO_PKG_VERSION"),
             revision: self.revision,
             installed: self.installed.iter().cloned().collect(),
             pending: self.selected.difference(&self.installed).cloned().collect(),
+            operations,
+            errors: self.errors.clone(),
+            startup_error: self.startup_error,
         }
+    }
+
+    fn start_worker(&mut self) -> bool {
+        if self.worker_running || self.queued.is_empty() {
+            return false;
+        }
+        self.worker_running = true;
+        true
     }
 }
 
@@ -204,6 +282,43 @@ fn read_selections(path: &Path, groups: &BTreeSet<String>) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+fn generated_asset_identity(filename: &str) -> Option<(&str, &str)> {
+    let (stem, extension) = filename.rsplit_once('.')?;
+    if !matches!(extension, "js" | "css" | "svg" | "png" | "woff" | "woff2")
+        || !stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    {
+        return None;
+    }
+    // Vite appends an eight-character content hash after the final separator.
+    let (name, suffix) = stem.split_at_checked(stem.len().checked_sub(9)?)?;
+    let hash = suffix.strip_prefix('-')?;
+    if name.is_empty()
+        || !hash
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+    {
+        return None;
+    }
+    Some((name, extension))
+}
+
+fn plain_directory(path: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    metadata.is_dir()
+}
+
 impl ComponentStore {
     fn new(inventory: Inventory, root: PathBuf) -> Self {
         let selection = read_selections(&root.join(SELECTIONS), &inventory.groups);
@@ -224,8 +339,12 @@ impl ComponentStore {
                 revision: 0,
                 selected: selection,
                 installed,
+                queued: VecDeque::new(),
+                active: None,
+                worker_running: false,
+                errors: BTreeMap::new(),
+                startup_error: None,
             }),
-            installation: Arc::new(Mutex::new(())),
         }
     }
 
@@ -234,6 +353,36 @@ impl ComponentStore {
             return Err("找不到该官方组件。");
         }
         Ok(())
+    }
+
+    fn prune_obsolete_assets(&self) {
+        let directory = self.root.join("assets");
+        if !plain_directory(&self.root) || !plain_directory(&directory) {
+            return;
+        }
+        let known_names = self
+            .inventory
+            .assets
+            .keys()
+            .filter_map(|path| generated_asset_identity(path.strip_prefix("assets/")?))
+            .collect::<BTreeSet<_>>();
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if generated_asset_identity(name)
+                .is_some_and(|identity| known_names.contains(&identity))
+                && !self
+                    .inventory
+                    .assets
+                    .contains_key(&format!("assets/{name}"))
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     fn group_assets(&self, group: &str) -> impl Iterator<Item = (&String, &ComponentAsset)> {
@@ -261,28 +410,139 @@ impl ComponentStore {
             .map_err(|_| WRITE_ERROR)
     }
 
-    fn consume_initial_selection(&self) -> Result<Vec<String>, &'static str> {
+    fn schedule_initial_selection(&self) -> bool {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
         let path = self.root.join(SELECTIONS);
         let contents = crate::document::bounded_read(&path, 4096)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .unwrap_or_default();
         if !contents.lines().any(|line| line == INITIAL_INSTALL_MARKER) {
-            return Ok(Vec::new());
+            return false;
         }
-        let state = self.state.read().map_err(|_| WRITE_ERROR)?;
-        let selected = state.selected.difference(&state.installed).cloned().collect();
-        let persist = state.selected.clone();
-        drop(state);
-        self.save_selection(&persist)?;
-        Ok(selected)
+        if let Err(error) = self.save_selection(&state.selected) {
+            state.startup_error = Some(error);
+            state.revision += 1;
+            return false;
+        }
+        let jobs = state
+            .selected
+            .difference(&state.installed)
+            .cloned()
+            .collect::<Vec<_>>();
+        state.queued.extend(jobs.into_iter().map(|id| ComponentJob {
+            id,
+            action: ComponentAction::Install,
+            installer_selected: true,
+        }));
+        state.revision += 1;
+        state.start_worker()
+    }
+
+    fn schedule(
+        &self,
+        id: String,
+        action: ComponentAction,
+    ) -> Result<(ComponentSnapshot, bool), &'static str> {
+        self.check_group(&id)?;
+        let mut state = self.state.write().map_err(|_| WRITE_ERROR)?;
+        let installed = state.installed.contains(&id);
+        let already_applied = match action {
+            ComponentAction::Install => installed,
+            ComponentAction::Uninstall => !installed,
+        };
+        if already_applied || state.is_running(&id) || state.queued.iter().any(|job| job.id == id) {
+            return Ok((state.snapshot(), false));
+        }
+        state.errors.remove(&id);
+        state.queued.push_back(ComponentJob {
+            id,
+            action,
+            installer_selected: false,
+        });
+        state.revision += 1;
+        let start = state.start_worker();
+        Ok((state.snapshot(), start))
+    }
+
+    fn start_next(
+        &self,
+    ) -> Option<(
+        String,
+        ComponentAction,
+        AbortRegistration,
+        ComponentSnapshot,
+    )> {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        while let Some(job) = state.queued.pop_front() {
+            if job.installer_selected && !state.selected.contains(&job.id) {
+                continue;
+            }
+            let id = job.id.clone();
+            let action = job.action;
+            let (abort, registration) = AbortHandle::new_pair();
+            state.active = Some(ActiveComponent { job, abort });
+            state.revision += 1;
+            return Some((id, action, registration, state.snapshot()));
+        }
+        state.worker_running = false;
+        None
+    }
+
+    fn cancel_installation(&self, id: &str) -> Result<ComponentSnapshot, &'static str> {
+        self.check_group(id)?;
+        let mut state = self.state.write().map_err(|_| WRITE_ERROR)?;
+        if state.installed.contains(id) {
+            return Ok(state.snapshot());
+        }
+        let mut selection = state.selected.clone();
+        if selection.remove(id) {
+            self.save_selection(&selection)?;
+            state.selected = selection;
+        }
+        state.queued.retain(|job| job.id != id);
+        if let Some(active) = state.active.as_ref().filter(|active| active.job.id == id) {
+            active.abort.abort();
+        }
+        state.errors.remove(id);
+        state.revision += 1;
+        Ok(state.snapshot())
+    }
+
+    fn finish_job(&self, downloaded: Result<DownloadedAssets, &'static str>) -> ComponentSnapshot {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(active) = state
+            .active
+            .take()
+            .filter(|active| !active.abort.is_aborted())
+        {
+            let id = active.job.id;
+            let result = downloaded.and_then(|pending| match active.job.action {
+                ComponentAction::Install => self.complete_install(&id, pending, &mut state),
+                ComponentAction::Uninstall => self.uninstall(&id, &mut state),
+            });
+            if let Err(error) = result {
+                state.errors.insert(id, error);
+            }
+        }
+        state.revision += 1;
+        state.snapshot()
     }
 
     async fn download_missing(
         &self,
         group: &str,
         version: &semver::Version,
-    ) -> Result<Vec<(PathBuf, Vec<u8>)>, &'static str> {
+    ) -> Result<DownloadedAssets, &'static str> {
         self.check_group(group)?;
         let missing = self
             .group_assets(group)
@@ -309,27 +569,14 @@ impl ComponentStore {
             let mut downloads = Vec::with_capacity(batch.len());
             for (file, asset) in batch {
                 let url = asset_url(version, file)?;
-                let expected = asset.sha256.clone();
-                let client = client.clone();
-                downloads.push((
-                    self.root.join(file),
-                    tauri::async_runtime::spawn(async move {
-                        download_asset(&client, url, &expected).await
-                    }),
-                ));
+                let path = self.root.join(file);
+                let client = &client;
+                downloads.push(async move {
+                    let bytes = download_asset(client, url, &asset.sha256).await?;
+                    Ok::<_, &'static str>((path, bytes))
+                });
             }
-            let mut results = downloads.into_iter();
-            while let Some((path, result)) = results.next() {
-                match result.await {
-                    Ok(Ok(bytes)) => pending.push((path, bytes)),
-                    failure => {
-                        for (_, task) in results {
-                            task.abort();
-                        }
-                        return Err(failure.ok().and_then(Result::err).unwrap_or(NETWORK_ERROR));
-                    }
-                }
-            }
+            pending.extend(try_join_all(downloads).await?);
         }
         Ok(pending)
     }
@@ -337,9 +584,9 @@ impl ComponentStore {
     fn complete_install(
         &self,
         group: &str,
-        pending: Vec<(PathBuf, Vec<u8>)>,
-    ) -> Result<ComponentSnapshot, &'static str> {
-        let mut state = self.state.write().map_err(|_| WRITE_ERROR)?;
+        pending: DownloadedAssets,
+        state: &mut ComponentState,
+    ) -> Result<(), &'static str> {
         let mut selection = state.selected.clone();
         let needs_save = selection.insert(group.to_owned());
         let mut written = Vec::new();
@@ -365,16 +612,13 @@ impl ComponentStore {
         }
         state.selected = selection;
         state.installed.insert(group.to_owned());
-        state.revision += 1;
-        Ok(state.snapshot())
+        Ok(())
     }
 
-    fn uninstall(&self, group: &str) -> Result<ComponentSnapshot, &'static str> {
-        self.check_group(group)?;
-        let mut state = self.state.write().map_err(|_| WRITE_ERROR)?;
+    fn uninstall(&self, group: &str, state: &mut ComponentState) -> Result<(), &'static str> {
         let mut selection = state.selected.clone();
         if !selection.remove(group) {
-            return Ok(state.snapshot());
+            return Ok(());
         }
         // Move files out of the served directory before recording the removal.
         // Restore the moved files if any move or selection write fails.
@@ -407,8 +651,7 @@ impl ComponentStore {
         }
         state.selected = selection;
         state.installed.remove(group);
-        state.revision += 1;
-        Ok(state.snapshot())
+        Ok(())
     }
 }
 
@@ -441,7 +684,41 @@ pub fn installed_components(app: tauri::AppHandle) -> Option<ComponentSnapshot> 
 }
 
 #[tauri::command]
-pub async fn install_official_component(
+pub fn install_official_component(
+    app: tauri::AppHandle,
+    component_id: String,
+) -> Result<ComponentSnapshot, String> {
+    schedule_component(app, component_id, ComponentAction::Install)
+}
+
+#[tauri::command]
+pub fn uninstall_official_component(
+    app: tauri::AppHandle,
+    component_id: String,
+) -> Result<ComponentSnapshot, String> {
+    schedule_component(app, component_id, ComponentAction::Uninstall)
+}
+
+fn schedule_component(
+    app: tauri::AppHandle,
+    id: String,
+    action: ComponentAction,
+) -> Result<ComponentSnapshot, String> {
+    let store = app
+        .state::<InstalledComponents>()
+        .0
+        .clone()
+        .ok_or(UNMANAGED_ERROR)?;
+    let (snapshot, start_worker) = store.schedule(id, action)?;
+    let _ = app.emit(COMPONENTS_CHANGED, &snapshot);
+    if start_worker {
+        tauri::async_runtime::spawn(run_queue(app, store));
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn cancel_official_component_installation(
     app: tauri::AppHandle,
     component_id: String,
 ) -> Result<ComponentSnapshot, String> {
@@ -450,60 +727,47 @@ pub async fn install_official_component(
         .0
         .clone()
         .ok_or(UNMANAGED_ERROR)?;
-    let installation = Arc::clone(&store.installation).lock_owned().await;
-    let pending = store
-        .download_missing(&component_id, &app.package_info().version)
-        .await?;
     tauri::async_runtime::spawn_blocking(move || {
-        let _installation = installation;
-        let state = store.complete_install(&component_id, pending)?;
-        let _ = app.emit(COMPONENTS_CHANGED, &state);
-        Ok(state)
+        let snapshot = store.cancel_installation(&component_id)?;
+        let _ = app.emit(COMPONENTS_CHANGED, &snapshot);
+        Ok(snapshot)
     })
     .await
     .map_err(|_| WRITE_ERROR)?
-    .map_err(str::to_owned)
 }
 
-#[tauri::command]
-pub async fn uninstall_official_component(
-    app: tauri::AppHandle,
-    component_id: String,
-) -> Result<ComponentSnapshot, String> {
-    let store = app
-        .state::<InstalledComponents>()
-        .0
-        .clone()
-        .ok_or(UNMANAGED_ERROR)?;
-    let installation = Arc::clone(&store.installation).lock_owned().await;
-    tauri::async_runtime::spawn_blocking(move || {
-        let _installation = installation;
-        let state = store.uninstall(&component_id)?;
-        let _ = app.emit(COMPONENTS_CHANGED, &state);
-        Ok(state)
-    })
-    .await
-    .map_err(|_| REMOVE_ERROR)?
+pub fn start_initial_installations(app: &tauri::AppHandle) {
+    let Some(store) = app.state::<InstalledComponents>().0.clone() else {
+        return;
+    };
+    store.prune_obsolete_assets();
+    if store.schedule_initial_selection() {
+        tauri::async_runtime::spawn(run_queue(app.clone(), store));
+    }
 }
 
-#[tauri::command]
-pub async fn consume_initial_component_selection(
-    app: tauri::AppHandle,
-) -> Result<Vec<String>, String> {
-    let store = app
-        .state::<InstalledComponents>()
-        .0
-        .clone()
-        .ok_or(UNMANAGED_ERROR)?;
-    let installation = Arc::clone(&store.installation).lock_owned().await;
-    let store_for_consume = Arc::clone(&store);
-    tauri::async_runtime::spawn_blocking(move || {
-        let _installation = installation;
-        store_for_consume.consume_initial_selection()
-    })
-    .await
-    .map_err(|_| WRITE_ERROR)??;
-    Ok(store.snapshot().pending)
+async fn run_queue(app: tauri::AppHandle, store: Arc<ComponentStore>) {
+    let version = app.package_info().version.clone();
+    while let Some((id, action, registration, snapshot)) = store.start_next() {
+        let _ = app.emit(COMPONENTS_CHANGED, &snapshot);
+        let downloaded = match action {
+            ComponentAction::Install => {
+                Abortable::new(store.download_missing(&id, &version), registration)
+                    .await
+                    .unwrap_or(Err(NETWORK_ERROR))
+            }
+            ComponentAction::Uninstall => Ok(Vec::new()),
+        };
+        let worker = Arc::clone(&store);
+        match tauri::async_runtime::spawn_blocking(move || worker.finish_job(downloaded)).await {
+            Ok(snapshot) => {
+                let _ = app.emit(COMPONENTS_CHANGED, &snapshot);
+            }
+            Err(_) => {
+                let _ = app.emit(COMPONENTS_CHANGED, &store.finish_job(Err(WRITE_ERROR)));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -560,9 +824,20 @@ mod tests {
         let name = "assets/pdf.js";
         let expected = &store.inventory.assets[name].sha256;
         let bytes = verified_payload(&compressed(b"PDF exporter"), expected).unwrap();
-        store
-            .complete_install("pdf", vec![(store.root.join(name), bytes)])
-            .unwrap()
+        schedule_and_start(store, "pdf", ComponentAction::Install);
+        store.finish_job(Ok(vec![(store.root.join(name), bytes)]))
+    }
+
+    fn schedule_and_start(store: &ComponentStore, id: &str, action: ComponentAction) {
+        store.schedule(id.to_owned(), action).unwrap();
+        let (active_id, active_action, _, _) = store.start_next().unwrap();
+        assert_eq!(active_id, id);
+        assert_eq!(active_action, action);
+    }
+
+    fn uninstall_component(store: &ComponentStore, id: &str) -> ComponentSnapshot {
+        schedule_and_start(store, id, ComponentAction::Uninstall);
+        store.finish_job(Ok(Vec::new()))
     }
 
     #[test]
@@ -590,9 +865,9 @@ mod tests {
         fs::remove_file(&selection).unwrap();
         fs::create_dir(&selection).unwrap();
         let pdf_asset = root.path().join("assets/pdf.js");
-        let result =
-            store.complete_install("pdf", vec![(pdf_asset.clone(), b"PDF exporter".to_vec())]);
-        assert_eq!(result, Err(WRITE_ERROR));
+        schedule_and_start(&store, "pdf", ComponentAction::Install);
+        let result = store.finish_job(Ok(vec![(pdf_asset.clone(), b"PDF exporter".to_vec())]));
+        assert_eq!(result.errors["pdf"], WRITE_ERROR);
         assert!(!pdf_asset.exists());
         assert_eq!(store.snapshot().installed, ["images"]);
         assert!(root.path().join("assets/raster.js").exists());
@@ -629,15 +904,43 @@ mod tests {
     }
 
     #[test]
+    fn removes_only_obsolete_generated_versions_of_managed_assets() {
+        let (root, mut store) = fixture();
+        let current = "assets/raster-Curr3nt0.js";
+        store.inventory.assets.insert(
+            current.to_owned(),
+            ComponentAsset {
+                sha256: String::new(),
+                components: vec!["images".to_owned()],
+            },
+        );
+        let obsolete = "assets/raster-OldVers1.js";
+        let unrelated = "assets/notes-OldVers1.js";
+        let custom = "assets/raster-backup.js";
+        let directory = "assets/raster-SubDir10.js";
+        for filename in [obsolete, current, unrelated, custom] {
+            fs::write(root.path().join(filename), b"fixture").unwrap();
+        }
+        fs::create_dir(root.path().join(directory)).unwrap();
+
+        store.prune_obsolete_assets();
+
+        assert!(!root.path().join(obsolete).exists());
+        for filename in [current, unrelated, custom, directory, "assets/raster.js"] {
+            assert!(root.path().join(filename).exists(), "{filename}");
+        }
+    }
+
+    #[test]
     fn uninstall_preserves_shared_files_until_the_last_group_is_removed() {
         let (root, store) = fixture();
         let installed = install_pdf(&store);
-        let remaining = store.uninstall("pdf").unwrap();
+        let remaining = uninstall_component(&store, "pdf");
         assert!(remaining.revision > installed.revision);
         assert_eq!(remaining.installed, ["images"]);
         assert!(!root.path().join("assets/pdf.js").exists());
         assert!(root.path().join("assets/raster.js").exists());
-        let empty = store.uninstall("images").unwrap();
+        let empty = uninstall_component(&store, "images");
         assert!(empty.revision > remaining.revision);
         assert!(empty.installed.is_empty());
         assert!(!root.path().join("assets/raster.js").exists());
@@ -647,20 +950,20 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_can_forget_a_selected_component_pending_repair() {
+    fn cancellation_can_forget_a_selected_component_pending_repair() {
         let (root, store) = fixture();
         install_pdf(&store);
         fs::remove_file(root.path().join("assets/pdf.js")).unwrap();
         let reopened = ComponentStore::new(store.inventory, root.path().to_owned());
         assert_eq!(reopened.snapshot().pending, ["pdf"]);
-        let snapshot = reopened.uninstall("pdf").unwrap();
+        let snapshot = reopened.cancel_installation("pdf").unwrap();
         assert!(snapshot.pending.is_empty());
         assert_eq!(snapshot.installed, ["images"]);
         assert!(root.path().join("assets/raster.js").exists());
     }
 
     #[test]
-    fn initial_installer_choices_are_consumed_once() {
+    fn initial_installer_choices_are_queued_once_and_cancelled_before_start() {
         let (root, store) = fixture();
         fs::write(
             root.path().join(SELECTIONS),
@@ -668,11 +971,108 @@ mod tests {
         )
         .unwrap();
         let reopened = ComponentStore::new(store.inventory, root.path().to_owned());
-        assert_eq!(reopened.consume_initial_selection().unwrap(), ["pdf"]);
-        assert!(reopened.consume_initial_selection().unwrap().is_empty());
+        assert!(reopened.schedule_initial_selection());
+        assert!(!reopened.schedule_initial_selection());
+        assert_eq!(
+            reopened.snapshot().operations["pdf"].action,
+            ComponentAction::Install
+        );
+        let (snapshot, started) = reopened
+            .schedule("pdf".to_owned(), ComponentAction::Install)
+            .unwrap();
+        assert!(!started);
+        assert_eq!(snapshot.operations.len(), 1);
         let persisted = fs::read_to_string(root.path().join(SELECTIONS)).unwrap();
         assert!(persisted.contains("pdf=1"));
         assert!(!persisted.contains("download-selected=1"));
+
+        let cancelled = reopened.cancel_installation("pdf").unwrap();
+        assert!(cancelled.operations.is_empty());
+        assert!(cancelled.pending.is_empty());
+        assert!(reopened.start_next().is_none());
+        assert!(
+            fs::read_to_string(root.path().join(SELECTIONS))
+                .unwrap()
+                .contains("pdf=0")
+        );
+    }
+
+    #[test]
+    fn active_cancellation_discards_completed_downloads_and_allows_retry() {
+        let (root, store) = fixture();
+        store
+            .schedule("pdf".to_owned(), ComponentAction::Install)
+            .unwrap();
+        let (_, _, registration, active) = store.start_next().unwrap();
+        assert!(active.operations["pdf"].running);
+
+        let (_, second_worker) = store
+            .schedule("pdf".to_owned(), ComponentAction::Install)
+            .unwrap();
+        assert!(!second_worker);
+        let cancelled = store.cancel_installation("pdf").unwrap();
+        assert!(cancelled.operations.is_empty());
+        assert!(
+            tauri::async_runtime::block_on(Abortable::new(std::future::ready(()), registration))
+                .is_err()
+        );
+
+        let pdf_asset = root.path().join("assets/pdf.js");
+        let finished = store.finish_job(Ok(vec![(pdf_asset.clone(), b"PDF exporter".to_vec())]));
+        assert!(finished.errors.is_empty());
+        assert_eq!(finished.installed, ["images"]);
+        assert!(!pdf_asset.exists());
+        assert!(store.start_next().is_none());
+
+        assert_eq!(install_pdf(&store).installed, ["images", "pdf"]);
+    }
+
+    #[test]
+    fn cancelling_an_installer_choice_preserves_the_other_queued_components() {
+        let (root, store) = fixture();
+        let raster = root.path().join("assets/raster.js");
+        fs::remove_file(&raster).unwrap();
+        fs::write(
+            root.path().join(SELECTIONS),
+            "[components]\r\npdf=1\r\nimages=1\r\n[installer]\r\ndownload-selected=1\r\n",
+        )
+        .unwrap();
+        let reopened = ComponentStore::new(store.inventory, root.path().to_owned());
+        assert!(reopened.schedule_initial_selection());
+        let (running, _, _, snapshot) = reopened.start_next().unwrap();
+        assert_eq!(running, "images");
+        assert!(!snapshot.operations["pdf"].running);
+
+        assert_eq!(
+            reopened.cancel_installation("pdf").unwrap().pending,
+            ["images"]
+        );
+        assert_eq!(
+            reopened
+                .finish_job(Ok(vec![(raster, b"raster renderer".to_vec())]))
+                .installed,
+            ["images"]
+        );
+        assert!(reopened.start_next().is_none());
+        assert!(!root.path().join("assets/pdf.js").exists());
+    }
+
+    #[test]
+    fn shares_failures_until_explicit_retry() {
+        let (_, store) = fixture();
+        schedule_and_start(&store, "pdf", ComponentAction::Install);
+        let failed = store.finish_job(Err(NETWORK_ERROR));
+        assert_eq!(failed, store.snapshot());
+        assert_eq!(failed.errors["pdf"], NETWORK_ERROR);
+        assert!(failed.operations.is_empty());
+        assert!(store.start_next().is_none());
+
+        let (retrying, started) = store
+            .schedule("pdf".to_owned(), ComponentAction::Install)
+            .unwrap();
+        assert!(started);
+        assert!(retrying.errors.is_empty());
+        assert!(!retrying.operations["pdf"].running);
     }
 
     #[test]

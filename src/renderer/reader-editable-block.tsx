@@ -12,6 +12,7 @@ interface ReaderEditableBlockProps {
   readonly allowMultiline?: boolean;
   readonly enabled: boolean;
   readonly initialCaret?: number;
+  readonly anchor?: number;
   readonly onCommit: (text: string, inline?: PreviewInlineText, live?: boolean) => boolean;
   readonly onDraftChange: (dirty: boolean) => void;
   readonly onActivityChange: (kind: 'composing' | 'committing', active: boolean) => void;
@@ -101,6 +102,7 @@ export function ReaderEditableBlock({
   allowMultiline = false,
   enabled,
   initialCaret,
+  anchor,
   onCommit,
   onDraftChange,
   onActivityChange,
@@ -262,6 +264,7 @@ export function ReaderEditableBlock({
     suppressContentEditableWarning: true,
     'data-reader-editable': enabled ? 'true' : undefined,
     'data-source-block-start': blockStart,
+    'data-preview-anchor': anchor,
     'aria-description': enabled ? (onSplit ? '输入实时同步，按 Enter 拆分段落，按 Escape 退出编辑'
       : '输入实时同步，按 Enter 或 Escape 退出编辑') : onStart ? '点击文字或按 Enter 开始编辑' : undefined,
     onClick: !enabled && onStart ? (event: React.MouseEvent<HTMLElement>) => {

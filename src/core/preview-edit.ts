@@ -2,7 +2,7 @@ import type { Heading, Nodes, Paragraph, PhrasingContent, Table } from 'mdast';
 import { parseMarkdownSnapshot, type MarkdownSnapshot } from './markdown-snapshot.ts';
 import { matchesPreviewInline, patchPreviewInline, type PreviewInlineText } from './preview-inline-text.ts';
 import { applyReaderMappedTextEdit, applyReaderPlainTextEdit, escapeReaderPlainText } from './reader-edit.ts';
-import { selectionMapFromSnapshot } from './selection-map.ts';
+import { previewInlineLeaves, type EditablePreviewLeaf } from './preview-inline-leaf.ts';
 import { buildSourceCommandPatch, type EditorSelection } from './editor-commands.ts';
 
 export interface PreviewSourceSpan {
@@ -97,30 +97,53 @@ function tableDraft(snapshot: MarkdownSnapshot, table: Table): PreviewTableDraft
   return { rows, alignments };
 }
 
+type DraftContainer = { readonly tagName: 'li' | 'blockquote'; readonly start: number };
+
+function splitContext(snapshot: MarkdownSnapshot, node: Paragraph, parent: Nodes, topLevel: boolean) {
+  if (topLevel) return { prefix: '', separator: '', container: undefined };
+  const position = node.position;
+  const start = position?.start.offset;
+  if (start === undefined || !position || position.start.line !== position.end.line) return;
+  const line = start - position.start.column + 1;
+  const prefix = snapshot.body.slice(line, start);
+  if (parent.type === 'blockquote' && /^(?:[ \t]*>[ \t]?)+[ \t]*$/u.test(prefix)) {
+    return { prefix, separator: prefix.trimEnd(), container: 'blockquote' as const };
+  }
+  if (parent.type !== 'listItem' || parent.children.length !== 1 || parent.children[0] !== node) return;
+  const marker = parent.position?.start.offset;
+  if (marker === undefined || marker < line || marker >= start) return;
+  const match = /^([-+*]|(\d{1,9})([.)]))([ \t]+)(?:\[[ xX]\]([ \t]+))?$/u.exec(snapshot.body.slice(marker, start));
+  if (!match || Boolean(match[5]) !== (typeof parent.checked === 'boolean')) return;
+  const count = match[2] ? String(Number(match[2]) + 1) : undefined;
+  const item = count && count.length <= 9 ? count + match[3] : match[1];
+  return { prefix: snapshot.body.slice(line, marker) + item + match[4] + (match[5] ? '[ ]' + match[5] : ''),
+    separator: '', container: 'li' as const };
+}
+
 export function collectPreviewEdits(source: string | MarkdownSnapshot, math = false) {
   const snapshot = typeof source === 'string' ? parseMarkdownSnapshot(source, { math }) : source;
-  const map = selectionMapFromSnapshot(snapshot, snapshot.bomOffset ? 3 : 0);
-  // Keep paragraphs containing Markdown soft line breaks editable. Their
-  // changed ranges are still checked by the source mapper before commit.
-  const mappedBlocks = new Map(map.blocks.filter(block => block.supported)
-    .map(block => [block.blockStart, block]));
   const text = new Map<number, string>();
   const paragraphs = new Set<number>();
+  const leaves = new Map<number, EditablePreviewLeaf>();
+  const listParagraphs = new Map<number, NonNullable<Paragraph['position']>>();
   const tasks = new Map<number, PreviewSourcePatch>();
   const tables = new Map<number, { span: PreviewSourceSpan; editable?: EditablePreviewTable }>();
   const code = new Map<number, { span: PreviewSourceSpan; label: string }>();
   const equations = new Map<number, { span: PreviewSourceSpan; display: boolean }>();
 
-  const visit = (node: Nodes, topLevel: boolean): void => {
+  const visit = (node: Nodes, parent: Nodes): void => {
+    const topLevel = parent.type === 'root';
     const span = spanFromNode(snapshot, node);
     if (span) {
       const start = span.from - snapshot.bomOffset;
       if ((node.type === 'paragraph' || node.type === 'heading') && editableInline(node.children)) {
-        const block = mappedBlocks.get(start);
-        if (block || (node.type === 'heading' && node.children.length === 0)) {
-          text.set(start, block?.visibleText ?? '');
-          if (topLevel && node.type === 'paragraph') paragraphs.add(start);
-        }
+        text.set(start, visibleInlineText(node.children));
+        if (node.type === 'paragraph' && splitContext(snapshot, node, parent, topLevel)) paragraphs.add(start);
+      } else if (node.type === 'paragraph' || node.type === 'heading' || node.type === 'tableCell') {
+        for (const leaf of previewInlineLeaves(node)) leaves.set(leaf.offset, leaf);
+      }
+      if (node.type === 'listItem' && node.children[0]?.type === 'paragraph' && node.children[0].position) {
+        listParagraphs.set(start, node.children[0].position);
       }
       if (node.type === 'listItem' && typeof node.checked === 'boolean') {
         const marker = /^(?:[-+*]|\d{1,9}[.)])[ \t]+\[([ xX])\](?=[ \t\r\n]|$)/u.exec(span.expected);
@@ -143,10 +166,10 @@ export function collectPreviewEdits(source: string | MarkdownSnapshot, math = fa
         equations.set(start, { span, display: node.type === 'math' });
       }
     }
-    if ('children' in node) node.children.forEach(child => visit(child, false));
+    if ('children' in node) node.children.forEach(child => visit(child, node));
   };
-  snapshot.root.children.forEach(node => visit(node, true));
-  return { text, paragraphs, tasks, tables, code, equations };
+  snapshot.root.children.forEach(node => visit(node, snapshot.root));
+  return { text, paragraphs, leaves, listParagraphs, tasks, tables, code, equations };
 }
 
 export function buildPreviewTextPatch(source: string, blockStart: number, previous: string, next: string, math: boolean,
@@ -207,6 +230,43 @@ export function buildPreviewTextPatch(source: string, blockStart: number, previo
 interface PreviewParagraphSplit extends PreviewSourcePatch {
   readonly nextBlock: number;
   readonly empty: boolean;
+  readonly container?: DraftContainer;
+}
+
+function paragraphAt(snapshot: MarkdownSnapshot, offset: number) {
+  function visit(node: Nodes, parent: Nodes): { node: Paragraph; context: NonNullable<ReturnType<typeof splitContext>> } | undefined {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start === undefined || end === undefined || offset < start || offset >= end) return;
+    if (node.type === 'paragraph' && start === offset && editableInline(node.children)) {
+      const context = splitContext(snapshot, node, parent, parent.type === 'root');
+      if (context) return { node, context };
+    }
+    if ('children' in node) {
+      for (const child of node.children) {
+        const found = visit(child, node);
+        if (found) return found;
+      }
+    }
+  }
+  for (const child of snapshot.root.children) {
+    const found = visit(child, snapshot.root);
+    if (found) return found;
+  }
+}
+
+function emptyDraftContainer(snapshot: MarkdownSnapshot, offset: number,
+  tagName: DraftContainer['tagName']): DraftContainer | undefined {
+  let container: DraftContainer | undefined;
+  function visit(node: Nodes) {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start === undefined || end === undefined || offset < start || offset > end) return;
+    if (node.type === (tagName === 'li' ? 'listItem' : 'blockquote')) container = { tagName, start };
+    if ('children' in node) node.children.forEach(visit);
+  }
+  visit(snapshot.root);
+  return container;
 }
 
 /** Copy complete inline nodes and close/reopen emphasis at partial ranges. */
@@ -243,14 +303,14 @@ export function buildPreviewParagraphSplitPatch(source: string, blockStart: numb
   if (!Number.isInteger(start) || !Number.isInteger(end) || start > end || !boundary(start) || !boundary(end)) return null;
   const snapshot = parseMarkdownSnapshot(source, { math });
   const lineEnding = /\r\n|\n|\r/u.exec(snapshot.body)?.[0] ?? '\n';
-  const gap = lineEnding.repeat(2);
-  const node = snapshot.root.children.find(child => child.type === 'paragraph' && child.position?.start.offset === blockStart);
+  const original = paragraphAt(snapshot, blockStart);
+  const node = original?.node;
   const span = node && spanFromNode(snapshot, node);
   if ((!node || node.type !== 'paragraph' || !span) && !emptyParagraph) return null;
   const from = span?.from ?? blockStart + snapshot.bomOffset;
   const to = span?.to ?? from;
   if (from < snapshot.bomOffset || to > source.length) return null;
-  const originalText = collectPreviewEdits(snapshot).text.get(blockStart);
+  const originalText = node && visibleInlineText(node.children);
   if ((emptyParagraph ? '' : originalText) !== previous &&
       (span?.expected !== previous || originalText !== previous.replace(/[ \t]+$/u, ''))) return null;
 
@@ -259,20 +319,28 @@ export function buildPreviewParagraphSplitPatch(source: string, blockStart: numb
   const edited = textPatch
     ? parseMarkdownSnapshot(source.slice(0, textPatch.from) + textPatch.insert + source.slice(textPatch.to), { math })
     : snapshot;
-  const paragraph = edited.root.children.find(child => child.type === 'paragraph' && child.position?.start.offset === blockStart);
-  if (text && (!paragraph || paragraph.type !== 'paragraph' || !editableInline(paragraph.children))) return null;
+  const paragraph = paragraphAt(edited, blockStart);
+  if (text && !paragraph) return null;
 
   const left = text.slice(0, start).trimEnd();
   const right = text.slice(end).trimStart();
-  const children = paragraph?.type === 'paragraph' ? paragraph.children : [];
+  const context = (paragraph ?? original)?.context;
+  if (context?.container && !left) return null;
+  const gap = context?.container === 'li' ? lineEnding + context.prefix :
+    lineEnding + (context?.separator ?? '') + lineEnding + (context?.prefix ?? '');
+  const children = paragraph?.node.children ?? [];
   const leftSource = left ? paragraphSlice(children, edited.body, 0, left.length, math) : '';
   const rightSource = right ? paragraphSlice(children, edited.body, text.length - right.length, text.length, math) : '';
   const insert = leftSource + gap + rightSource;
   const nextBlock = blockStart + leftSource.length + gap.length;
-  const next = collectPreviewEdits(source.slice(0, from) + insert + source.slice(to), math);
-  if (left && (!next.paragraphs.has(blockStart) || next.text.get(blockStart) !== left)) return null;
-  if (right && (!next.paragraphs.has(nextBlock) || next.text.get(nextBlock) !== right)) return null;
-  return { from, to, expected: source.slice(from, to), insert, nextBlock, empty: !right };
+  const next = parseMarkdownSnapshot(source.slice(0, from) + insert + source.slice(to), { math });
+  const leftBlock = paragraphAt(next, blockStart);
+  const rightBlock = paragraphAt(next, nextBlock);
+  if (left && (!leftBlock || leftBlock.context.container !== context?.container || visibleInlineText(leftBlock.node.children) !== left)) return null;
+  if (right && (!rightBlock || rightBlock.context.container !== context?.container || visibleInlineText(rightBlock.node.children) !== right)) return null;
+  const container = !right && context?.container ? emptyDraftContainer(next, nextBlock, context.container) : undefined;
+  if (!right && context?.container && !container) return null;
+  return { from, to, expected: source.slice(from, to), insert, nextBlock, empty: !right, container };
 }
 
 export function buildPreviewFormatPatch(

@@ -13,6 +13,10 @@
 }
 .reader-editable-block { outline: 1px solid transparent; outline-offset: 4px; border-radius: 2px; cursor: text; }
 .markdown-body .reader-editable-block { white-space: pre-wrap; }
+.markdown-body li > .preview-tight-item { margin-block: 0; }
+.markdown-body li > .preview-task-paragraph { display: inline; }
+.markdown-body li > .preview-task-paragraph::before { content: ' '; }
+.markdown-body .preview-inline-editor { outline-offset: 1px; }
 .reader-editable-block:hover { outline-color: var(--line); }
 .reader-editable-block[data-reader-editable]:focus { outline: 1px solid var(--accent); outline-offset: 4px; }
 .reader-empty-block { min-height: 1.5em; }

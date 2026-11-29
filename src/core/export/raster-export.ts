@@ -1,6 +1,7 @@
 import { zipSync } from 'fflate';
 import { ExportError, type DocumentSnapshot, type ExportArtifact, type ExportOptions } from './contracts.ts';
 import { exportBackground, exportFilename, exportHtmlPage, prepareExportContent, type ExportContent } from './html-export.ts';
+import type { PdfText } from './pdf-engine.ts';
 
 const IMAGE_WIDTH = 900;
 const MAX_CANVAS_SIDE = 16_384;
@@ -14,6 +15,16 @@ const IMAGE_MIME = { png: 'image/png', jpg: 'image/jpeg' } as const;
 
 type RasterFormat = keyof typeof IMAGE_MIME;
 type VerticalBand = Readonly<{ top: number; bottom: number }>;
+type Page = Readonly<{ top: number; height: number }>;
+
+export interface ExportProgress {
+  readonly signal: AbortSignal;
+  readonly onPage: (completed: number, total: number) => void;
+}
+
+function checkAborted(progress?: ExportProgress) {
+  progress?.signal.throwIfAborted();
+}
 
 export function rasterDimensions(width: number, height: number, scale: number): { width: number; height: number } {
   const outputWidth = Math.ceil(width * scale);
@@ -85,6 +96,18 @@ function textBands(body: HTMLElement, bodyTop: number, pageHeight: number): read
     for (const bounds of range.getClientRects()) include(bounds);
   }
   for (const item of body.querySelectorAll('img, math')) include(item.getBoundingClientRect());
+  for (const heading of body.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
+    const next = heading.nextElementSibling;
+    if (!next) continue;
+    range.selectNodeContents(next);
+    const line = Array.from(range.getClientRects())
+      .filter(box => box.width > 0 && box.height > 0)
+      .sort((left, right) => left.top - right.top || left.bottom - right.bottom)[0];
+    if (!line) continue;
+    const top = Math.floor(heading.getBoundingClientRect().top - bodyTop);
+    const bottom = Math.ceil(line.bottom - bodyTop);
+    if (bottom > top && bottom - top < pageHeight) bands.push({ top, bottom });
+  }
   return bands;
 }
 
@@ -105,7 +128,7 @@ function outputScale(options?: Readonly<ExportOptions>): number {
   return scale;
 }
 
-function pdfLayout(options?: Readonly<ExportOptions>) {
+export function pdfLayout(options?: Readonly<ExportOptions>) {
   const paper = options?.paper ?? 'a4';
   const orientation = options?.orientation ?? 'portrait';
   const margin = options?.marginMm ?? 12;
@@ -118,7 +141,7 @@ function pdfLayout(options?: Readonly<ExportOptions>) {
   const contentWidthMm = widthMm - margin * 2;
   const width = Math.floor(contentWidthMm * MM_TO_PX);
   const pageHeight = Math.floor(width * (heightMm - margin * 2) / contentWidthMm);
-  return { paper, orientation, margin, contentWidthMm, width, pageHeight };
+  return { widthMm, heightMm, margin, contentWidthMm, width, pageHeight };
 }
 
 async function withExportPage<T>(
@@ -128,8 +151,10 @@ async function withExportPage<T>(
   options: Readonly<ExportOptions> | undefined,
   render: (body: HTMLElement) => Promise<T>,
   maxImageHeight?: number,
+  signal?: AbortSignal,
 ): Promise<T> {
   if (typeof document === 'undefined') throw new ExportError('native-host-required', '此格式需要浏览器或桌面应用的排版环境。');
+  signal?.throwIfAborted();
   const frame = document.createElement('iframe');
   frame.title = '导出渲染';
   frame.tabIndex = -1;
@@ -139,7 +164,10 @@ async function withExportPage<T>(
     position: 'fixed', top: '0', left: '-10000px', width: `${width}px`, height: '800px', border: '0', pointerEvents: 'none',
   });
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  let abortLoad: (() => void) | undefined;
   const loaded = new Promise<void>((resolve, reject) => {
+    abortLoad = () => reject(signal?.reason);
+    signal?.addEventListener('abort', abortLoad, { once: true });
     frame.addEventListener('load', () => resolve(), { once: true });
     timeout = setTimeout(() => reject(new ExportError('render-failed', '等待导出排版超时。')), 15_000);
   });
@@ -153,6 +181,7 @@ async function withExportPage<T>(
     Object.assign(body.style, { maxWidth: 'none', width: `${width}px`, padding: `${padding}px`, margin: '0', backgroundColor: exportBackground(options) });
     childDocument.documentElement.style.overflow = 'hidden';
     await childDocument.fonts.ready;
+    signal?.throwIfAborted();
     for (const image of childDocument.images) {
       try {
         await image.decode();
@@ -165,6 +194,7 @@ async function withExportPage<T>(
         fallback.textContent = `${image.alt || '图片'}（图片无法解码）`;
         image.replaceWith(fallback);
       }
+      signal?.throwIfAborted();
     }
     const overflows = [...body.querySelectorAll('pre, table, math')].some(
       element => element.clientWidth > 0 && element.scrollWidth > element.clientWidth + 1,
@@ -175,35 +205,31 @@ async function withExportPage<T>(
     return await render(body);
   } finally {
     clearTimeout(timeout);
+    if (abortLoad) signal?.removeEventListener('abort', abortLoad);
     frame.remove();
   }
 }
 
+function captureDocument(body: HTMLElement): string {
+  const fragment = document.importNode(body, true);
+  const stylesheet = body.ownerDocument.querySelector('style');
+  if (stylesheet) fragment.prepend(document.importNode(stylesheet, true));
+  return new XMLSerializer().serializeToString(fragment);
+}
+
 async function capture(
-  body: HTMLElement,
+  markup: string,
   width: number,
+  documentHeight: number,
   height: number,
   scale: number,
   background: string,
   top = 0,
 ): Promise<HTMLCanvasElement> {
   const expected = rasterDimensions(width, height, scale);
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('width', String(expected.width));
-  svg.setAttribute('height', String(expected.height));
-  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-  const content = document.createElementNS(svg.namespaceURI, 'foreignObject');
-  content.setAttribute('width', String(width));
-  content.setAttribute('height', String(Math.ceil(body.getBoundingClientRect().height)));
-  content.setAttribute('y', String(-top));
-  const fragment = document.importNode(body, true);
-  const stylesheet = body.ownerDocument.querySelector('style');
-  if (stylesheet) fragment.prepend(document.importNode(stylesheet, true));
-  content.append(fragment);
-  svg.append(content);
-
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${expected.width}" height="${expected.height}" viewBox="0 0 ${width} ${height}"><foreignObject width="${width}" height="${documentHeight}" y="${-top}">${markup}</foreignObject></svg>`;
   const image = new Image();
-  image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(svg))}`;
+  image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   await image.decode();
 
   const canvas = document.createElement('canvas');
@@ -227,15 +253,16 @@ function encodeCanvas(canvas: HTMLCanvasElement, mime: string): Promise<Blob> {
 }
 
 async function captureImage(
-  body: HTMLElement,
+  markup: string,
   format: RasterFormat,
   width: number,
+  documentHeight: number,
   height: number,
   scale: number,
   background: string,
   top = 0,
 ): Promise<Uint8Array> {
-  const canvas = await capture(body, width, height, scale, background, top);
+  const canvas = await capture(markup, width, documentHeight, height, scale, background, top);
   try {
     const image = await encodeCanvas(canvas, IMAGE_MIME[format]);
     return new Uint8Array(await image.arrayBuffer());
@@ -248,63 +275,158 @@ async function renderImage(
   content: ExportContent,
   format: RasterFormat,
   options?: Readonly<ExportOptions>,
+  progress?: ExportProgress,
 ): Promise<Uint8Array> {
   const scale = outputScale(options);
   const background = exportBackground(options);
   if (options?.splitImages) {
     return withExportPage(content, IMAGE_WIDTH, 36, options, async body => {
       const segments = pageCuts(body, IMAGE_SEGMENT_HEIGHT, MAX_IMAGE_SEGMENTS);
+      const markup = captureDocument(body);
+      const height = Math.ceil(body.getBoundingClientRect().height);
       const files: Record<string, Uint8Array> = {};
       let payloadBytes = 0;
+      progress?.onPage(0, segments.length);
       for (const [index, segment] of segments.entries()) {
-        const image = await captureImage(body, format, IMAGE_WIDTH, segment.height, scale, background, segment.top);
+        checkAborted(progress);
+        const image = await captureImage(markup, format, IMAGE_WIDTH, height, segment.height, scale, background, segment.top);
+        checkAborted(progress);
         payloadBytes += image.length;
         if (payloadBytes > MAX_OUTPUT_BYTES) {
           throw new ExportError('document-too-large', '分段图片超过 64 MiB。请选择较低清晰度，或拆分文档。');
         }
         files[`page-${String(index + 1).padStart(3, '0')}.${format}`] = image;
+        progress?.onPage(index + 1, segments.length);
       }
       return zipSync(files, { level: 0 });
-    }, IMAGE_SEGMENT_HEIGHT - 8);
+    }, IMAGE_SEGMENT_HEIGHT - 8, progress?.signal);
   }
   return withExportPage(content, IMAGE_WIDTH, 36, options, async body => {
     const height = Math.ceil(body.getBoundingClientRect().height);
     try {
-      return await captureImage(body, format, IMAGE_WIDTH, height, scale, background);
+      progress?.onPage(0, 1);
+      const image = await captureImage(captureDocument(body), format, IMAGE_WIDTH, height, height, scale, background);
+      checkAborted(progress);
+      progress?.onPage(1, 1);
+      return image;
     } catch (error) {
       if (error instanceof ExportError && error.code === 'document-too-large') {
         throw new ExportError('document-too-large', '单张图片超出尺寸上限。请降低清晰度或选择分段图片（ZIP）。');
       }
       throw error;
     }
-  });
+  }, undefined, progress?.signal);
+}
+
+function splitTextRuns(body: HTMLElement, pages: readonly Page[], layout: ReturnType<typeof pdfLayout>) {
+  const owner = body.ownerDocument;
+  const range = owner.createRange();
+  const walker = owner.createTreeWalker(body.querySelector('main') ?? body, NodeFilter.SHOW_TEXT);
+  const bodyBounds = body.getBoundingClientRect();
+  const mmPerPixel = layout.contentWidthMm / layout.width;
+  const pointPerPixel = mmPerPixel * 72 / 25.4;
+  const margin = layout.margin * 72 / 25.4;
+  const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  const layers: PdfText[][] = pages.map(() => []);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!node.textContent?.trim() || node.parentElement?.closest('annotation, annotation-xml')) continue;
+    const text = (node as Text).data;
+    const rect = (start: number, end: number) => {
+      range.setStart(node, start);
+      range.setEnd(node, end);
+      return range.getBoundingClientRect();
+    };
+    range.selectNodeContents(node);
+    const rectangles = Array.from(range.getClientRects()).filter(box => box.width > 0 && box.height > 0);
+    const add = (value: string, box: DOMRect) => {
+      if (!value || !box.width || !box.height) return;
+      const y = box.top - bodyBounds.top + box.height / 2;
+      const index = pages.findIndex(page => page.top <= y && y < page.top + page.height);
+      if (index < 0) return;
+      layers[index].push({
+        text: value, x: margin + (box.left - bodyBounds.left) * pointPerPixel,
+        y: margin + (box.bottom - bodyBounds.top - pages[index].top) * pointPerPixel,
+        width: box.width * pointPerPixel, height: box.height * pointPerPixel,
+      });
+    };
+    if (rectangles.length === 1) {
+      add(text, rectangles[0]);
+      continue;
+    }
+    const segments = Array.from(graphemes.segment(text));
+    let start = 0;
+    while (start < segments.length) {
+      const offset = segments[start].index;
+      const top = rect(offset, offset + segments[start].segment.length).top;
+      let left = start + 1;
+      let right = segments.length;
+      while (left < right) {
+        const mid = Math.ceil((left + right) / 2);
+        const last = segments[mid - 1];
+        if (Math.abs(rect(last.index, last.index + last.segment.length).top - top) < 1) left = mid;
+        else right = mid - 1;
+      }
+      const end = segments[left]?.index ?? text.length;
+      add(text.slice(offset, end), rect(offset, end));
+      start = left;
+    }
+  }
+  return layers;
+}
+
+export async function previewPdfLayout(content: ExportContent, options: Readonly<ExportOptions>, signal: AbortSignal) {
+  const layout = pdfLayout(options);
+  return withExportPage(content, layout.width, 0, options, async body => {
+    const pages = pageCuts(body, layout.pageHeight, MAX_PDF_PAGES);
+    return {
+      ...layout, pages, markup: captureDocument(body), background: exportBackground(options),
+      documentHeight: Math.ceil(body.getBoundingClientRect().height),
+    };
+  }, layout.pageHeight - 8, signal);
+}
+
+export async function previewPdfPage(layout: Awaited<ReturnType<typeof previewPdfLayout>>, index: number, signal: AbortSignal) {
+  const page = layout.pages[index];
+  const canvas = await capture(layout.markup, layout.width, layout.documentHeight, page.height, 1, layout.background, page.top);
+  try {
+    signal.throwIfAborted();
+    return await encodeCanvas(canvas, IMAGE_MIME.png);
+  } finally {
+    canvas.width = 0;
+  }
 }
 
 async function renderPdf(
   content: ExportContent,
   options?: Readonly<ExportOptions>,
+  progress?: ExportProgress,
 ): Promise<Uint8Array> {
   const { createPdf } = await import('./pdf-engine.ts');
   const layout = pdfLayout(options);
   const scale = outputScale(options);
   return withExportPage(content, layout.width, 0, options, async body => {
     const cuts = pageCuts(body, layout.pageHeight, MAX_PDF_PAGES);
-    const pdf = createPdf(layout.orientation, layout.paper);
-    pdf.setProperties({ title: options?.title?.trim() || content.title, creator: 'ExtenDown' });
+    const pdf = await createPdf(layout.widthMm, layout.heightMm, options?.title?.trim() || content.title);
     const background = exportBackground(options);
+    const rgb = [1, 3, 5].map(index => Number.parseInt(background.slice(index, index + 2), 16) / 255) as [number, number, number];
+    const markup = captureDocument(body);
+    const documentHeight = Math.ceil(body.getBoundingClientRect().height);
+    const text = splitTextRuns(body, cuts, layout);
     let imageBytes = 0;
+    progress?.onPage(0, cuts.length);
     for (const [index, page] of cuts.entries()) {
-      const image = await captureImage(body, 'jpg', layout.width, page.height, scale, background, page.top);
+      checkAborted(progress);
+      const image = await captureImage(markup, 'jpg', layout.width, documentHeight, page.height, scale, background, page.top);
+      checkAborted(progress);
       imageBytes += image.length;
       if (imageBytes > MAX_OUTPUT_BYTES) throw new ExportError('document-too-large', 'PDF 导出超过 64 MiB。请选择较低清晰度，或拆分文档。');
-      if (index > 0) pdf.addPage();
-      pdf.setFillColor(background);
-      pdf.rect(0, 0, pdf.internal.pageSize.getWidth(), pdf.internal.pageSize.getHeight(), 'F');
-      pdf.addImage(image, 'JPEG', layout.margin, layout.margin,
-        layout.contentWidthMm, page.height * layout.contentWidthMm / layout.width);
+      await pdf.addPage(image, layout.margin, layout.contentWidthMm, page.height * layout.contentWidthMm / layout.width,
+        rgb, text[index]);
+      progress?.onPage(index + 1, cuts.length);
     }
-    return new Uint8Array(pdf.output('arraybuffer'));
-  }, layout.pageHeight - 8);
+    checkAborted(progress);
+    return pdf.save();
+  }, layout.pageHeight - 8, progress?.signal);
 }
 
 export async function exportRendered(
@@ -312,11 +434,14 @@ export async function exportRendered(
   snapshot: Readonly<DocumentSnapshot>,
   options?: Readonly<ExportOptions>,
   prepared?: ExportContent,
+  progress?: ExportProgress,
 ): Promise<ExportArtifact> {
   if (typeof document === 'undefined') throw new ExportError('native-host-required', '此格式需要浏览器或桌面应用的排版环境。');
   try {
     const content = prepared ?? await prepareExportContent(snapshot);
-    const bytes = await (format === 'pdf' ? renderPdf(content, options) : renderImage(content, format, options));
+    checkAborted(progress);
+    const bytes = await (format === 'pdf' ? renderPdf(content, options, progress) : renderImage(content, format, options, progress));
+    checkAborted(progress);
     if (bytes.byteLength > MAX_OUTPUT_BYTES) throw new ExportError('document-too-large', '导出超过 64 MiB。请选择较低清晰度，或拆分文档。');
     const split = format !== 'pdf' && options?.splitImages;
     const filename = exportFilename(snapshot.name, format);
@@ -325,6 +450,7 @@ export async function exportRendered(
       mimeType: format === 'pdf' ? 'application/pdf' : split ? 'application/zip' : IMAGE_MIME[format],
     };
   } catch (error) {
+    checkAborted(progress);
     if (error instanceof ExportError) throw error;
     throw new ExportError('render-failed', '无法渲染所选导出格式。请检查文档内容后重试。');
   }

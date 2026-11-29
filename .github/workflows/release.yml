@@ -1,9 +1,12 @@
 name: Release Windows installer
 
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing application tag to publish
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -11,12 +14,16 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24.20.0'
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
@@ -31,7 +38,13 @@ jobs:
         run: npm ci
 
       - name: Build Windows installer
-        run: npm run tauri -- build --config src-tauri/tauri.windows.conf.json --bundles nsis
+        run: npm run tauri -- build --config src-tauri/tauri.windows.conf.json --bundles nsis -- --locked
+
+      - name: Verify components match the exact build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: node scripts/verify-windows-release.mjs ($env:RELEASE_TAG.Substring(1))
 
       - name: Publish installer
         env:
@@ -39,24 +52,36 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = $env:GITHUB_REF_NAME
-          if ($version -notmatch '^v\d+\.\d+\.\d+$') {
-            throw "Unexpected release tag $version"
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Unexpected release tag $tag"
           }
-
-          $installers = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis/*-x64-setup.exe' -File)
-          if ($installers.Count -ne 1) {
-            throw "Expected one x64 NSIS installer, found $($installers.Count)"
-          }
-
+          $version = $tag.Substring(1)
+          $installer = Get-Item -LiteralPath "src-tauri/target/release/bundle/nsis/ExtenDown_${version}_x64-setup.exe"
+          $checksum = 'sha256:' + (Get-FileHash -LiteralPath $installer.FullName).Hash.ToLowerInvariant()
           $repository = $env:GITHUB_REPOSITORY
-          gh release view $version --repo $repository 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $version $installers[0].FullName --clobber --repo $repository
-          } else {
-            gh release create $version $installers[0].FullName --verify-tag --title "ExtenDown $version" --notes 'Windows x64 installer for ExtenDown.' --repo $repository
+          $release = gh release view $tag --repo $repository --json databaseId,isDraft,assets
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag $installer.FullName --draft --verify-tag --title "ExtenDown $tag" --generate-notes --repo $repository
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to create the Windows Release.' }
+            $release = gh release view $tag --repo $repository --json databaseId,isDraft,assets
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to read the draft Windows Release.' }
+          } elseif (($release | ConvertFrom-Json).isDraft) {
+            gh release upload $tag $installer.FullName --clobber --repo $repository
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to attach the Windows installer.' }
           }
 
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Failed to publish the Windows installer.'
+          $record = $release | ConvertFrom-Json
+          $asset = gh api "repos/$repository/releases/$($record.databaseId)" --jq ".assets[] | select(.name == `"$($installer.Name)`") | .digest"
+          if ($LASTEXITCODE -ne 0 -or $asset -ne $checksum) { throw 'The hosted installer checksum differs from this build.' }
+          if ($record.isDraft) {
+            gh release edit $tag --draft=false --latest --repo $repository
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to publish the Windows Release.' }
           }
+          $public = "https://github.com/$repository/releases/download/$tag/$($installer.Name)"
+          for ($attempt = 0; $attempt -lt 6; $attempt++) {
+            $status = curl.exe --silent --head --location --output NUL --write-out '%{http_code}' $public
+            if ($LASTEXITCODE -eq 0 -and $status -eq '200') { exit 0 }
+            Start-Sleep -Seconds 5
+          }
+          throw 'The installer did not become publicly downloadable.'

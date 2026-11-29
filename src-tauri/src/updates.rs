@@ -207,6 +207,31 @@ fn release_url(tag: &str) -> CommandResult<String> {
 #[tauri::command]
 pub fn open_update_release(tag: String) -> CommandResult<()> {
     let url = release_url(&tag)?;
+    open_browser(&url).map_err(|_| "update-open-failed")
+}
+
+fn document_url(reference: &str) -> CommandResult<Url> {
+    if reference.len() > 8192 || reference.chars().any(char::is_control) {
+        return Err("link-open-failed");
+    }
+    let url = Url::parse(reference).map_err(|_| "link-open-failed")?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("link-open-failed");
+    }
+    Ok(url)
+}
+
+#[tauri::command]
+pub fn open_external_document_link(reference: String) -> CommandResult<()> {
+    let url = document_url(&reference)?;
+    open_browser(url.as_str()).map_err(|_| "link-open-failed")
+}
+
+fn open_browser(url: &str) -> std::io::Result<()> {
     #[cfg(windows)]
     let mut browser = {
         use std::os::windows::process::CommandExt;
@@ -219,7 +244,7 @@ pub fn open_update_release(tag: String) -> CommandResult<()> {
     #[cfg(all(not(windows), not(target_os = "macos")))]
     let mut browser = Command::new("xdg-open");
 
-    browser.arg(url).spawn().map_err(|_| "update-open-failed")?;
+    browser.arg(url).spawn()?;
     Ok(())
 }
 
@@ -270,6 +295,26 @@ mod tests {
             "v0.2.0%2F",
         ] {
             assert_eq!(release_url(value), Err("update-open-failed"));
+        }
+    }
+
+    #[test]
+    fn only_opens_https_document_links_in_the_browser() {
+        assert_eq!(
+            document_url("https://example.org/guide?q=1#example")
+                .unwrap()
+                .as_str(),
+            "https://example.org/guide?q=1#example"
+        );
+        for reference in [
+            "http://example.org/",
+            "//example.org/",
+            "file:///C:/example.md",
+            "javascript:alert(1)",
+            "https://user@example.org/",
+            "https://example.org/\n",
+        ] {
+            assert_eq!(document_url(reference), Err("link-open-failed"));
         }
     }
 

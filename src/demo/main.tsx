@@ -8,8 +8,9 @@ import { createRoot } from 'react-dom/client';
 import { editorSelectionPosition, markdownToEditorText } from '../core/editor-text';
 import { buildSourceCommandPatch, EDITOR_COMMANDS, isSourceCommand, shortcutLabel, type EditorCommand, type EditorCommandId, type SourcePatch } from '../core/editor-commands';
 import type { DocumentSnapshot } from '../core/export';
-import { buildSourceOutline } from '../core/source-outline';
+import { projectSourceOutline } from '../core/source-outline';
 import { parseMarkdownSnapshot } from '../core/markdown-snapshot';
+import { sectionsFromSnapshot } from '../core/sections';
 import { builtinMathModule, builtinMermaidModule, extraLanguagesExtension } from '../core/plugins/builtin';
 import type { Nodes } from 'mdast';
 import { ExportDialog } from '../renderer/export-dialog';
@@ -23,7 +24,7 @@ import { ScriptCommands, useScriptPlugins, type ScriptRunEntry } from './script-
 import { Settings, useExtensions } from './settings';
 import { CommandPalette, EditorSearch, useCommandShortcuts, useShortcuts } from './commands';
 import { WorkspacePanel } from './workspace-panel';
-import { ReadingSearch, useSplitScroll } from './preview-navigation';
+import { ReadingSearch, usePreviewJump, useSplitScroll } from './preview-navigation';
 import './style.css';
 
 type ViewMode = 'source' | 'split' | 'preview';
@@ -36,8 +37,9 @@ const EXTRA_FENCE_LANGUAGES = ['c', 'cpp', 'csharp', 'go', 'java', 'lua', 'markd
 
 function detectOptionalSyntax(source: string, mathActive: boolean, mermaidActive: boolean) {
   const found = new Set<'math' | 'mermaid'>();
-  if (mathActive && mermaidActive) return found;
-  const { root } = parseMarkdownSnapshot(source, { math: !mathActive });
+  const detectMath = !mathActive && source.indexOf('$') !== source.lastIndexOf('$');
+  if (!detectMath && mermaidActive) return found;
+  const { root } = parseMarkdownSnapshot(source, { math: mathActive || detectMath });
   function visit(node: Nodes) {
     if (!mathActive && (node.type === 'math' || node.type === 'inlineMath')) found.add('math');
     if (!mermaidActive && node.type === 'code' && node.lang?.toLowerCase() === 'mermaid') found.add('mermaid');
@@ -84,22 +86,30 @@ function App() {
   const [syncScroll, setSyncScroll] = useState(true);
   const [presentation, setPresentation] = useState(false);
   const mixed = view.format.lineEnding === 'mixed';
+  const focused = presentation && plugins.focusAvailable;
+  const activeMode = focused ? 'preview' : mode;
   const revision = session.currentRevision();
   // Preview editing uses source offsets for every direct edit. Rendering a
   // deferred snapshot here lets CodeMirror publish one revision while the
   // preview still exposes ranges from an older revision, which makes edits
   // appear stale and can invalidate the block after an Enter split.
   const previewSource = source;
-  const outline = useMemo(() => outlineOpen ? buildSourceOutline(previewSource) : [], [previewSource, outlineOpen]);
+  const mathActive = plugins.markdown.some(item => item.id === builtinMathModule.manifest.id);
+  const mermaidActive = plugins.markdown.some(item => item.id === builtinMermaidModule.manifest.id);
+  const outline = useMemo(() => outlineOpen
+    ? projectSourceOutline(sectionsFromSnapshot(parseMarkdownSnapshot(previewSource, { math: mathActive }))) : [],
+  [previewSource, outlineOpen, mathActive]);
   const cursor = useMemo(() => editorSelectionPosition(source, selection.start, selection.end), [source, selection]);
   const resolveImage = session.resolveImage;
   const fenceLanguages = useMemo(() => [
     ...(plugins.markdown.some(item => item.id === extraLanguagesExtension.id) ? EXTRA_FENCE_LANGUAGES : []),
     ...(plugins.markdown.some(item => item.id === builtinMermaidModule.manifest.id) ? ['mermaid'] : []),
   ], [plugins.markdown]);
-  const optionalSyntax = useMemo(() => detectOptionalSyntax(previewSource,
-    plugins.markdown.some(item => item.id === builtinMathModule.manifest.id),
-    plugins.markdown.some(item => item.id === builtinMermaidModule.manifest.id)), [previewSource, plugins.markdown]);
+  const previewVisible = activeMode !== 'source';
+  const optionalSyntax = useMemo(() => previewVisible && plugins.componentsReady
+    ? detectOptionalSyntax(previewSource, mathActive, mermaidActive) : new Set<'math' | 'mermaid'>(),
+  [previewSource, previewVisible, plugins.componentsReady, mathActive, mermaidActive]);
+  const previewJump = usePreviewJump(readingPane, view.key, revision, previewVisible);
 
   useLayoutEffect(() => {
     const editor = sourcePane.current && EditorView.findFromDOM(sourcePane.current);
@@ -170,8 +180,6 @@ function App() {
     action();
   }
 
-  const focused = presentation && plugins.focusAvailable;
-  const activeMode = focused ? 'preview' : mode;
   useSplitScroll(sourcePane, readingPane, view.key, activeMode === 'split' && syncScroll);
   const writable = !mixed && !pending;
 
@@ -405,6 +413,7 @@ function App() {
                   </button>)}
                 </div>}
                 <MarkdownPreview key={view.key} source={previewSource} extensions={plugins.markdown} resolveImage={resolveImage}
+                  onOpenLink={desktop ? session.openPreviewLink : undefined}
                   editing={!focused ? editing : undefined} />
               </div>
             </section>}
@@ -412,7 +421,10 @@ function App() {
               <div className="outline-title">文档目录<button type="button" aria-label="关闭目录" onClick={() => setOutlineOpen(false)}>×</button></div>
               {outline.length ? outline.map(heading => <button type="button" key={heading.key}
                 style={{ paddingInlineStart: 10 + Math.min(heading.depth - 1, 5) * 10 }}
-                onClick={() => jump(heading.sourceOffset)}>{heading.title}</button>) : <p>文档暂无标题</p>}
+                onClick={() => {
+                  if (activeMode !== 'preview') jump(heading.sourceOffset);
+                  else if (session.canLeaveInput()) previewJump(heading.sourceOffset);
+                }}>{heading.title}</button>) : <p>文档暂无标题</p>}
             </aside>}
           </div>
           <footer className="statusbar">

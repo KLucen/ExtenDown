@@ -1,4 +1,5 @@
-import { useEffect, useState, type RefObject } from 'react';
+import { EditorView } from '@codemirror/view';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { useReaderSearch } from '../renderer/use-reader-search';
 
 export function ReadingSearch({ documentKey, source, onClose }: { documentKey: string; source: string; onClose: () => void }) {
@@ -34,12 +35,51 @@ export function ReadingSearch({ documentKey, source, onClose }: { documentKey: s
   </form>;
 }
 
+function previewTop(container: HTMLElement, element: HTMLElement): number {
+  return container.scrollTop + element.getBoundingClientRect().top - container.getBoundingClientRect().top - container.clientTop;
+}
+
+export function usePreviewJump(reading: RefObject<HTMLDivElement | null>, documentKey: number, revision: number, enabled: boolean) {
+  const pending = useRef<MutationObserver | null>(null);
+  useEffect(() => () => {
+    pending.current?.disconnect();
+    pending.current = null;
+  }, [documentKey, revision, enabled]);
+  return useCallback((offset: number) => {
+    pending.current?.disconnect();
+    pending.current = null;
+    const container = reading.current;
+    if (!container) return;
+    const reveal = () => {
+      const target = container.querySelector<HTMLElement>(`[data-preview-anchor="${offset}"]`);
+      if (!target) return false;
+      container.scrollTop = previewTop(container, target) - 16;
+      target.focus({ preventScroll: true });
+      return true;
+    };
+    if (reveal()) return;
+    const observer = new MutationObserver(() => {
+      if (reveal()) {
+        observer.disconnect();
+        if (pending.current === observer) pending.current = null;
+      }
+    });
+    observer.observe(container, { childList: true, subtree: true });
+    pending.current = observer;
+  }, [reading]);
+}
+
 export function useSplitScroll(sourcePane: RefObject<HTMLElement | null>, reading: RefObject<HTMLDivElement | null>,
   documentKey: number, enabled: boolean) {
   useEffect(() => {
-    const source = sourcePane.current?.querySelector<HTMLElement>('.cm-scroller');
+    const sourceEditor = sourcePane.current && EditorView.findFromDOM(sourcePane.current);
+    if (!enabled || !sourceEditor || !reading.current) return;
+    const editor = sourceEditor;
+    const source = editor.scrollDOM;
     const target = reading.current;
-    if (!enabled || !source || !target) return;
+    let anchors: { offset: number; element: HTMLElement }[] | null = null;
+    const observer = new MutationObserver(() => { anchors = null; });
+    observer.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-preview-anchor'] });
     let frame = 0;
     let pending: { origin: HTMLElement; destination: HTMLElement } | undefined;
     const synchronized = new WeakMap<HTMLElement, number>();
@@ -54,9 +94,35 @@ export function useSplitScroll(sourcePane: RefObject<HTMLElement | null>, readin
         if (!pending) return;
         const { origin, destination } = pending;
         pending = undefined;
-        const available = origin.scrollHeight - origin.clientHeight;
-        if (available <= 0) return;
-        const top = origin.scrollTop / available * (destination.scrollHeight - destination.clientHeight);
+        const originMax = origin.scrollHeight - origin.clientHeight;
+        const destinationMax = destination.scrollHeight - destination.clientHeight;
+        if (originMax <= 0 || destinationMax <= 0) return;
+        if (!anchors) {
+          anchors = [];
+          for (const element of target.querySelectorAll<HTMLElement>('[data-preview-anchor]')) {
+            const offset = Number(element.dataset.previewAnchor);
+            if (offset > (anchors.at(-1)?.offset ?? -1)) anchors.push({ offset, element });
+          }
+        }
+        const viewTop = editor.documentTop - source.getBoundingClientRect().top + source.scrollTop;
+        const sourceTop = (index: number) => viewTop + editor.lineBlockAt(Math.min(anchors![index].offset, editor.state.doc.length)).top;
+        const readingTop = (index: number) => previewTop(target, anchors![index].element);
+        const from = origin === source ? sourceTop : readingTop;
+        const to = origin === source ? readingTop : sourceTop;
+        const position = origin.scrollTop;
+        let low = 0;
+        let high = anchors.length;
+        while (low < high) {
+          const middle = Math.floor((low + high) / 2);
+          if (from(middle) <= position) low = middle + 1;
+          else high = middle;
+        }
+        const start = low === 0 ? 0 : from(low - 1);
+        const end = low === anchors.length ? originMax : from(low);
+        const destStart = low === 0 ? 0 : to(low - 1);
+        const destEnd = low === anchors.length ? destinationMax : to(low);
+        const mapped = destStart + (destEnd - destStart) * (end > start ? (position - start) / (end - start) : 0);
+        const top = position < 1 ? 0 : position >= originMax - 1 ? destinationMax : Math.min(destinationMax, Math.max(0, mapped));
         if (Math.abs(destination.scrollTop - top) < 2) return;
         destination.scrollTop = top;
         synchronized.set(destination, destination.scrollTop);
@@ -70,6 +136,7 @@ export function useSplitScroll(sourcePane: RefObject<HTMLElement | null>, readin
       source.removeEventListener('scroll', fromSource);
       target.removeEventListener('scroll', fromReading);
       cancelAnimationFrame(frame);
+      observer.disconnect();
     };
   }, [sourcePane, reading, documentKey, enabled]);
 }

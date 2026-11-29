@@ -16,11 +16,13 @@ ExtenDown 是基于 Tauri v2 的本地 Markdown 编辑器。左侧可折叠侧�
 - 从顶栏「命令」搜索内置或已授权的插件操作。在「设置 → 快捷键」可更改绑定和恢复默认。
 - 「设置 → 插件」列出全部官方组件。点击「下载并安装」从 GitHub 获取当前应用版本的组件，装好后可以离线使用、启停或卸载。Windows 首次安装器也可勾选想要的组件，应用首次启动时自动下载所选项。[ExtendownPlugin](https://github.com/KLucen/ExtendownPlugin)
 - 点击「GitHub 插件目录 → 查看插件」可下载主题和命令插件，也可用「安装插件文件」导入本地 `.edplugin`。主题在「常规 → 外观」切换。命令插件启用后可在插件设置中直接运行其命令，也可从顶栏「命令」搜索运行；变更会先显示审阅结果。[命令插件开发指南](docs/PLUGIN-DEVELOPMENT.zh-CN.md)
-- 从顶栏「导出」选择 HTML、PDF、PNG 或 JPG，在同一个弹窗调整格式选项并查看内容预览。HTML 可离线打开，PDF 以图像分页，PNG 和 JPG 可输出单张图或分段图片 ZIP。
+- 从顶栏「导出」选择 HTML、PDF、PNG 或 JPG。PDF 提供分页预览，正文可以搜索和复制，排版保留图表及公式。PNG 和 JPG 可输出单张图或分段图片 ZIP。生成分页文件时会显示进度，并可在打开保存对话框前取消。
 
 Windows 的 NSIS 安装器默认将核心编辑器安装到 `%LOCALAPPDATA%\extendown\app`，可在向导中修改路径。安装器将 ExtenDown 注册为 `.md` 和 `.markdown` 的候选应用，安装后可从「设置 → 常规 → 选择 .md 默认应用」打开 Windows 系统设置。
 
 每轮开发验收后，使用新版本的 NSIS 安装包覆盖更新桌面应用。升级沿用安装目录和组件选择，需更换资源的组件会在插件页显示「待重新下载」。
+
+发布时，先把 Windows 构建产出的官方组件附件放到 ExtendownPlugin 的同版本 Release。ExtenDown 的发布流程会核对安装包本次构建的组件清单和远程附件 SHA-256，再公开 Windows 安装包。
 
 ## 开发与构建
 

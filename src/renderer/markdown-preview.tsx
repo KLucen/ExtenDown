@@ -12,13 +12,14 @@ import {
   type PreviewSourcePatch, type PreviewSourceSpan,
 } from '../core/preview-edit.ts';
 import { buildPreviewCellPatch, collectPreviewTableCells, type EditablePreviewCell } from '../core/preview-table-cell.ts';
+import { buildPreviewLeafPatch, type EditablePreviewLeaf } from '../core/preview-inline-leaf.ts';
 import type { PreviewInlineText } from '../core/preview-inline-text.ts';
 import { EDITOR_COMMANDS, commandShortcut, shortcutForKey, type EditorSelection, type ShortcutOverrides } from '../core/editor-commands.ts';
 import { ReaderEditableBlock, readerCaretOffset } from './reader-editable-block';
 import { ReaderMarkdown } from './reader-markdown';
 import { PreviewTableEditor } from './preview-table-editor';
 import { PreviewCodeBlock } from './preview-code-block';
-import { buildPreviewLayout } from './preview-layout';
+import { addPreviewAnchors, buildPreviewLayout, type EmptyPreviewDraft } from './preview-layout';
 import { SourceSelectionToolbar } from './source-command-menu';
 import './preview-edit.css';
 
@@ -66,7 +67,7 @@ interface ActiveText extends PreviewVersion {
   readonly initialCaret?: number;
   readonly source: string;
   readonly reading: ReadingOptions;
-  accepted: PreviewSnapshot & { text: string };
+  accepted: PreviewSnapshot & { text: string; leaf?: EditablePreviewLeaf };
 }
 
 interface ActiveCell extends PreviewVersion {
@@ -157,6 +158,23 @@ function PreviewCell({ children }: { readonly children: ReactNode }) {
   </span>;
 }
 
+function PreviewInlineEditor({ leaf, children }: { readonly leaf: EditablePreviewLeaf; readonly children: ReactNode }) {
+  const controls = useContext(PreviewEditContext);
+  if (!controls) return children;
+  const { offset, text } = leaf;
+  const active = controls.activeText?.offset === offset;
+  return <ReaderEditableBlock as="span" blockStart={offset} sourceText={text}
+    documentKey={controls.documentKey} enabled={active} tabIndex={controls.ready || active ? 0 : undefined}
+    initialCaret={active ? controls.activeText?.initialCaret : undefined}
+    className="preview-inline-editor" allowMultiline={/[\r\n]/u.test(text)}
+    onStart={controls.ready || active ? () => controls.startText(offset) : undefined}
+    onCommit={(next, inline, live) => controls.commitText(offset, next, inline, live)}
+    onDraftChange={controls.setDraft} onActivityChange={controls.setActivity} onRestricted={controls.report}
+    onCancel={() => controls.focusBlock(offset)} onFinish={() => controls.finishText(offset)}>
+    {children}
+  </ReaderEditableBlock>;
+}
+
 function PreviewText({ as, offset, text, splittable = false, children, ...props }: HeadingProps & {
   readonly as: 'p' | HeadingTag;
   readonly offset?: number;
@@ -211,7 +229,8 @@ function PreviewText({ as, offset, text, splittable = false, children, ...props 
   };
   return <><ReaderEditableBlock as={as} blockStart={offset} documentKey={controls.documentKey}
     enabled={active} initialCaret={active ? controls.activeText?.initialCaret : undefined}
-    sourceText={text} allowMultiline={splittable} id={props.id} className={props.className} tabIndex={0}
+    sourceText={text} allowMultiline={/[\r\n]/u.test(text)} id={props.id} className={props.className} tabIndex={0}
+    anchor={(props as { 'data-preview-anchor'?: number })['data-preview-anchor']}
     onCommit={(next, inline, live) => controls.commitText(offset, next, inline, live)}
     onDraftChange={controls.setDraft} onActivityChange={controls.setActivity}
     onSplit={splittable ? (next, selection, inline) => controls.splitText(offset, next, selection, inline) : undefined}
@@ -346,13 +365,26 @@ function PreviewImage({ reference, alt, title, resolveImage }: {
   return <span className="image-placeholder" role="img" aria-label={alt || '图片'}>{alt || '图片'}（未加载）</span>;
 }
 
-export function MarkdownPreview({ source, extensions, highlightCode = true, resolveImage, editing }: ReadingOptions & {
+function openablePreviewLink(href?: string): href is string {
+  if (!href || href.startsWith('#') || /^[\\/]/u.test(href) || href.includes('\\')) return false;
+  if (/^https:\/\//iu.test(href)) return true;
+  if (/^[a-z][a-z0-9+.-]*:/iu.test(href)) return false;
+  try {
+    const path = decodeURIComponent(href.split(/[?#]/u, 1)[0]);
+    return !/^[\\/]/u.test(path) && !path.includes('\\') && /\.(md|markdown|txt)$/iu.test(path);
+  } catch {
+    return false;
+  }
+}
+
+export function MarkdownPreview({ source, extensions, highlightCode = true, resolveImage, onOpenLink, editing }: ReadingOptions & {
   readonly source: string;
   readonly resolveImage?: ImageResolver;
+  readonly onOpenLink?: (reference: string) => void;
   readonly editing?: PreviewEditing;
 }) {
   const [activeText, setActiveText] = useState<ActiveText | null>(null);
-  const [emptyParagraph, setEmptyParagraph] = useState<{ source: string; documentKey: string; offset: number }>();
+  const [emptyParagraph, setEmptyParagraph] = useState<EmptyPreviewDraft & { source: string; documentKey: string }>();
   const [activeTable, setActiveTable] = useState<{ table: EditablePreviewTable; version: PreviewVersion }>();
   const [activeCell, setActiveCell] = useState<ActiveCell>();
   const [feedback, setFeedback] = useState<{ reason: string; draft?: string }>();
@@ -459,15 +491,19 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
   useLayoutEffect(startPressedCell);
   const startText = (offset: number, initialCaret?: number) => {
     if (!editing || !ready) return;
+    const leaf = edits?.leaves.get(offset);
     setFeedback(undefined);
     setActiveText({ offset, initialCaret, source, documentKey: editing.documentKey, revision: editing.revision,
-      accepted: { source, revision: editing.revision, text: edits?.text.get(offset) ?? '' },
+      accepted: { source, revision: editing.revision, text: leaf?.text ?? edits?.text.get(offset) ?? '', leaf },
       reading: { extensions, highlightCode } });
   };
-  const blankOffset = emptyParagraph?.source === activeSource && emptyParagraph?.documentKey === editing?.documentKey
-    ? emptyParagraph?.offset : projection.snapshot.body.length === 0 ? 0 : undefined;
-  const previewTree = useMemo(() => buildPreviewLayout(projection.renderTree, projection.snapshot.body,
-    editable ? blankOffset : undefined), [blankOffset, editable, projection.renderTree, projection.snapshot.body]);
+  const draft = emptyParagraph?.source === activeSource && emptyParagraph?.documentKey === editing?.documentKey
+    ? emptyParagraph : undefined;
+  const blankOffset = draft?.offset ?? (projection.snapshot.body.length === 0 ? 0 : undefined);
+  const previewTree = useMemo(() => addPreviewAnchors(
+    buildPreviewLayout(projection.renderTree, projection.snapshot.body, editable && !draft?.container ? blankOffset : undefined),
+    projection.snapshot.bomOffset, edits, editable ? draft : undefined,
+  ), [blankOffset, draft, editable, edits, projection]);
   useLayoutEffect(() => {
     const target = splitTarget.current;
     if (!target || !ready || !editing) return;
@@ -479,7 +515,8 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     if (!ready || !press?.released) return;
     textPress.current = null;
     if (press.documentKey === editing?.documentKey && press.source === source &&
-      (edits?.text.get(press.offset) ?? (press.offset === blankOffset ? '' : undefined)) === press.text) {
+      (edits?.leaves.get(press.offset)?.text ?? edits?.text.get(press.offset) ??
+        (press.offset === blankOffset ? '' : undefined)) === press.text) {
       startText(press.offset, press.caret);
     }
   };
@@ -491,14 +528,21 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     startText,
     finishText: offset => {
       if (activeText?.offset !== offset) return;
-      if (edits?.paragraphs.has(offset) && activeText.accepted.text === '') {
-        setEmptyParagraph({ offset, source: activeText.accepted.source, documentKey: activeText.documentKey });
+      if (!activeText.accepted.leaf && activeText.accepted.text === '' && (draft?.offset === offset || edits?.paragraphs.has(offset))) {
+        setEmptyParagraph({ offset, source: activeText.accepted.source, documentKey: activeText.documentKey, container: draft?.container });
       }
       setActiveText(null);
     },
     commitText: (offset, next, inline, live) => {
       if (activeText?.offset !== offset) return false;
       const { accepted, documentKey } = activeText;
+      if (accepted.leaf) {
+        const result = buildPreviewLeafPatch(parseMarkdownSnapshot(accepted.source, { math }), accepted.leaf, next, math);
+        const updated = result && applyPatch({ ...result.patch, typing: live }, { documentKey, revision: accepted.revision }, accepted.source);
+        if (!updated || !result) return false;
+        activeText.accepted = { ...updated, text: next, leaf: result.leaf };
+        return true;
+      }
       const empty = accepted.text === '' && (blankOffset === offset || edits?.paragraphs.has(offset));
       const patch = buildPreviewTextPatch(accepted.source, offset, accepted.text, next, math, empty, inline);
       const updated = patch && applyPatch({ ...patch, typing: live }, { documentKey, revision: accepted.revision }, accepted.source);
@@ -513,7 +557,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
       const patch = buildPreviewParagraphSplitPatch(accepted.source, offset, accepted.text, next, selection, math, empty, inline);
       const updated = patch && applyPatch(patch, { documentKey, revision: accepted.revision }, accepted.source);
       if (!updated) return false;
-      const target = { documentKey, source: updated.source, offset: patch.nextBlock };
+      const target = { documentKey, source: updated.source, offset: patch.nextBlock, container: patch.container };
       splitTarget.current = target;
       setEmptyParagraph(patch.empty ? target : undefined);
       setDraft(false);
@@ -574,7 +618,8 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
       h6: props => renderHeading('h6', props),
       p: ({ node, children, ...props }) => {
         const blank = node?.properties.dataEmptyDraft;
-        if (typeof blank === 'number') return <PreviewText as="p" offset={blank} text="" splittable className="reader-empty-block" />;
+        if (typeof blank === 'number') return <PreviewText as="p" offset={blank} text=""
+          splittable={!draft?.container} className="reader-empty-block" />;
         const offset = node?.position?.start.offset;
         return <PreviewText {...props} as="p" offset={offset}
           splittable={offset !== undefined && edits?.paragraphs.has(offset)}
@@ -582,6 +627,12 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
       },
       a: ({ href, id, children, className, title, 'aria-label': label, 'aria-describedby': describedBy }) => {
         const fragment = resolvePreviewFragment(href, projection.fragments);
+        if (!fragment && onOpenLink && openablePreviewLink(href)) {
+          return <a href="#" className={className} title={title ?? href} aria-label={label} onClick={event => {
+            event.preventDefault();
+            onOpenLink(href);
+          }} onAuxClick={event => event.preventDefault()}>{children}</a>;
+        }
         if (!fragment) return <span className="preview-link-muted">{children}</span>;
         const anchor = fragmentId(fragment);
         const referenceId = mappedId(id);
@@ -595,6 +646,11 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
         }}>{children}</a>;
       },
       img: ({ src, alt, title }) => <PreviewImage reference={typeof src === 'string' ? src : undefined} alt={alt} title={title} resolveImage={resolveImage} />,
+      span: ({ node, children, ...props }) => {
+        const offset = node?.properties.dataEditableLeaf;
+        const leaf = typeof offset === 'number' ? edits?.leaves.get(offset) : undefined;
+        return leaf ? <PreviewInlineEditor leaf={leaf}>{children}</PreviewInlineEditor> : <span {...props}>{children}</span>;
+      },
       li: ({ node, children, id, ...props }) => {
         const offset = node?.position?.start.offset;
         const task = offset === undefined ? undefined : edits?.tasks.get(offset);
@@ -650,7 +706,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
         return <PreviewEquation equation={equation}>{createElement('math', props, children)}</PreviewEquation>;
       },
     };
-  }, [diagrams, edits, markdownCode, previewId, projection, resolveImage, tableCells]);
+  }, [diagrams, draft?.container, edits, markdownCode, onOpenLink, previewId, projection, resolveImage, tableCells]);
 
   return <>
     <style>{READING_EXTENSION_CSS}</style>
@@ -674,10 +730,10 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
           }
         }
         if (!event.isPrimary || event.button !== 0 || !activeEdit || !(event.target instanceof Element)) return;
-        const block = event.target.closest<HTMLElement>('p[data-source-block-start]:not([data-reader-editable]), h1[data-source-block-start]:not([data-reader-editable]), h2[data-source-block-start]:not([data-reader-editable]), h3[data-source-block-start]:not([data-reader-editable]), h4[data-source-block-start]:not([data-reader-editable]), h5[data-source-block-start]:not([data-reader-editable]), h6[data-source-block-start]:not([data-reader-editable])');
+        const block = event.target.closest<HTMLElement>('.reader-editable-block[data-source-block-start]:not([data-reader-editable]):not(.preview-cell-editor)');
         if (!block || !event.currentTarget.contains(block)) return;
         const offset = Number(block.dataset.sourceBlockStart);
-        const text = edits?.text.get(offset) ?? (offset === blankOffset ? '' : undefined);
+        const text = edits?.leaves.get(offset)?.text ?? edits?.text.get(offset) ?? (offset === blankOffset ? '' : undefined);
         const range = block.ownerDocument.caretRangeFromPoint?.(event.clientX, event.clientY);
         if (text === undefined) return;
         const caret = range ? readerCaretOffset(block, range.startContainer, range.startOffset) : undefined;

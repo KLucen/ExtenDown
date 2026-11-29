@@ -3,6 +3,7 @@ import test from 'node:test';
 import { buildPreviewProjection, resolvePreviewFragment } from '../src/core/preview-projection.ts';
 import { extraLanguagesExtension, mathMarkdownExtension } from '../src/core/plugins/builtin.ts';
 import { loadAdditionalLanguages, loadMathRenderer } from '../src/core/plugins/reading-extensions.ts';
+import { markdownAnchorLine, offsetAtLine } from '../src/demo/workspace-links.ts';
 
 function elements(root) {
   const found = [];
@@ -49,6 +50,15 @@ test('fragment lookup accepts only titles in the current source, including dupli
   for (const value of ['#引文标题', '#%E0%A4', '#', 'paper.md#中文', 'file:///paper.md#中文', 'https://example.invalid/#中文', undefined]) {
     assert.equal(resolvePreviewFragment(value, fragments), null);
   }
+});
+
+test('workspace links locate the matching heading after loading a document with CRLF', () => {
+  const source = '\uFEFF# 中文\r\n\r\n## 中文\r\n';
+  const line = markdownAnchorLine(source, encodeURIComponent('中文-1'));
+  assert.equal(line, 3);
+  assert.equal(source.slice(offsetAtLine(source, line), -2), '## 中文');
+  assert.equal(markdownAnchorLine(source, '中文'), 1);
+  assert.equal(markdownAnchorLine(source, 'missing'), undefined);
 });
 
 test('the optional math module adds MathML only for parsed Markdown formulas', async () => {

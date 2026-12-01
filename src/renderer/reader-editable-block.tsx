@@ -73,8 +73,9 @@ function previewInlineText(element: HTMLElement | null): PreviewInlineText | und
   const parts: PreviewInlineText[number][] = [];
   for (const node of element.childNodes) {
     if (node.nodeType === Node.TEXT_NODE) {
-      const previous = parts.at(-1);
       const text = node.textContent ?? '';
+      if (!text) continue;
+      const previous = parts.at(-1);
       if (typeof previous === 'string') parts[parts.length - 1] = previous + text;
       else parts.push(text);
       continue;

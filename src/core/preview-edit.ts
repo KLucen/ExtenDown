@@ -219,8 +219,8 @@ export function buildPreviewTextPatch(source: string, blockStart: number, previo
     });
   }
   if (!edit.ok || !matchesVisibleText(edit.content)) {
-    const patch = inline && patchPreviewInline(snapshot, original.children, inline, math);
-    return patch && matchesVisibleText(source.slice(0, patch.from) + patch.insert + source.slice(patch.to)) ? patch : null;
+    return inline ? patchPreviewInline(snapshot, original.children, inline, math, patch =>
+      matchesVisibleText(source.slice(0, patch.from) + patch.insert + source.slice(patch.to))) : null;
   }
   const from = edit.sourceStart + bomOffset;
   const to = edit.sourceEnd + bomOffset;

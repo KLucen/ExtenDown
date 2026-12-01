@@ -390,6 +390,10 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
   const [feedback, setFeedback] = useState<{ reason: string; draft?: string }>();
   const authority = useRef(editing);
   authority.current = editing;
+  // A new desktop link callback must not remount contenteditable on every keystroke.
+  const openLink = useRef(onOpenLink);
+  openLink.current = onOpenLink;
+  const canOpenLink = Boolean(onOpenLink);
   const activity = useRef(new Set<PreviewActivity>());
   const activeEdit = activeText ?? activeCell;
   const activeSource = activeEdit?.source ?? source;
@@ -627,10 +631,10 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
       },
       a: ({ href, id, children, className, title, 'aria-label': label, 'aria-describedby': describedBy }) => {
         const fragment = resolvePreviewFragment(href, projection.fragments);
-        if (!fragment && onOpenLink && openablePreviewLink(href)) {
+        if (!fragment && canOpenLink && openablePreviewLink(href)) {
           return <a href="#" className={className} title={title ?? href} aria-label={label} onClick={event => {
             event.preventDefault();
-            onOpenLink(href);
+            openLink.current?.(href);
           }} onAuxClick={event => event.preventDefault()}>{children}</a>;
         }
         if (!fragment) return <span className="preview-link-muted">{children}</span>;
@@ -706,7 +710,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
         return <PreviewEquation equation={equation}>{createElement('math', props, children)}</PreviewEquation>;
       },
     };
-  }, [diagrams, draft?.container, edits, markdownCode, onOpenLink, previewId, projection, resolveImage, tableCells]);
+  }, [diagrams, draft?.container, edits, markdownCode, canOpenLink, previewId, projection, resolveImage, tableCells]);
 
   return <>
     <style>{READING_EXTENSION_CSS}</style>
@@ -730,7 +734,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
           }
         }
         if (!event.isPrimary || event.button !== 0 || !activeEdit || !(event.target instanceof Element)) return;
-        const block = event.target.closest<HTMLElement>('.reader-editable-block[data-source-block-start]:not([data-reader-editable]):not(.preview-cell-editor)');
+        const block = event.target.closest<HTMLElement>('[data-source-block-start]:not([data-reader-editable]):not(.preview-cell-editor)');
         if (!block || !event.currentTarget.contains(block)) return;
         const offset = Number(block.dataset.sourceBlockStart);
         const text = edits?.leaves.get(offset)?.text ?? edits?.text.get(offset) ?? (offset === blankOffset ? '' : undefined);

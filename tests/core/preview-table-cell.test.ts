@@ -64,6 +64,35 @@ test('one edit session preserves independent formatting spans within the same ce
   assert.equal(apply(source, patch), '| Key |\n| --- |\n| **new \\| first** &amp; _changed_ |\n');
 });
 
+test('text at a styled cell boundary follows the edited inline span', () => {
+  for (const [type, marker] of [['strong', '**'], ['emphasis', '*'], ['delete', '~~']] as const) {
+    const styled = (text: string) => ({ type, children: [text] });
+    const source = `| Key | Next |\n| --- | --- |\n| ${marker}Item${marker} end | untouched |\n`;
+    const cell = cellAt(source, 1, 0);
+    assert.ok(cell);
+    const inside = buildPreviewCellPatch(source, cell, 'Item7 end', false, [styled('Item7'), ' end']);
+    assert.equal(apply(source, inside), source.replace('Item', 'Item7'));
+    const outside = buildPreviewCellPatch(source, cell, 'Item7 end', false, [styled('Item'), '7 end']);
+    assert.equal(apply(source, outside), source.replace(' end', '7 end'));
+    const space = buildPreviewCellPatch(source, cell, 'Item  end', false, [styled('Item '), ' end']);
+    assert.equal(apply(source, space), source.replace('Item', 'Item&#32;'));
+    assert.equal(buildPreviewCellPatch(source, cell, 'Item7 end', false, ['Item7 end']), null);
+  }
+});
+
+test('typed outer whitespace remains visible in a plain cell while the next word is entered', () => {
+  const source = '| Key | Next |\n| --- | --- |\n| Item | untouched |\n';
+  const cell = cellAt(source, 1, 0);
+  assert.ok(cell);
+  const spaced = apply(source, buildPreviewCellPatch(source, cell, ' Item ', false, [' Item ']));
+  assert.equal(spaced, source.replace('Item', '&#32;Item&#32;'));
+  const spacedCell = cellAt(spaced, 1, 0);
+  assert.equal(spacedCell?.text, ' Item ');
+  assert.ok(spacedCell);
+  const continued = apply(spaced, buildPreviewCellPatch(spaced, spacedCell, ' Item full', false, [' Item full']));
+  assert.equal(continued, source.replace('Item', '&#32;Item full'));
+});
+
 test('clearing a first or last cell preserves rows without optional outer pipes', () => {
   const source = 'A | B\n--- | ---\nx | y\nx | z\n';
   const first = cellAt(source, 0, 0);

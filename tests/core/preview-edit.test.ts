@@ -108,6 +108,56 @@ test('preview edits multiple styled leaves in one commit and preserves their Mar
   assert.equal(apply('**文字**\n\n后续', deletion), '\n\n后续');
 });
 
+test('preview maps inserts at a style boundary next to unchanged soft line breaks', () => {
+  const tail = '\r\nPatterson（托马斯·派特森） **是美国政治人物\r\n，也是出版人。';
+  for (const [type, marker] of [['strong', '**'], ['emphasis', '*'], ['delete', '~~']] as const) {
+    const source = '\uFEFF' + marker + 'Thomas M.' + marker + tail + '\r\n\r\n## 后续';
+    const previous = 'Thomas M.' + tail;
+    const patch = buildPreviewTextPatch(source, 0, previous, 'Thomas M.7' + tail, false, false,
+      [{ type, children: ['Thomas M.7'] }, tail]);
+    assert.ok(patch, type);
+    assert.equal(apply(source, patch), source.replace('Thomas M.', 'Thomas M.7'));
+  }
+});
+
+test('preview writes multiline styled text and edge spaces while retaining quote prefixes', () => {
+  const source = '> **First &amp; second\r\n> third** tail\r\n\r\nNext';
+  const previous = 'First & second\r\nthird tail';
+  const next = 'First & second\r\nthird  tail';
+  const patch = buildPreviewTextPatch(source, 2, previous, next, false, false,
+    [{ type: 'strong', children: ['First & second\r\nthird '] }, ' tail']);
+  assert.ok(patch);
+  const spaced = apply(source, patch);
+  assert.equal(spaced, source.replace('third', 'third&#32;'));
+  const continued = buildPreviewTextPatch(spaced, 2, next, 'First & second\r\nthird fourth tail', false, false,
+    [{ type: 'strong', children: ['First & second\r\nthird fourth'] }, ' tail']);
+  assert.ok(continued);
+  assert.equal(apply(spaced, continued), source.replace('third', 'third fourth'));
+});
+
+test('preview can replace all the text of a multiline styled span with one line', () => {
+  const source = '> **First line\r\n> second line** tail\r\n\r\nNext';
+  const patch = buildPreviewTextPatch(source, 2, 'First line\r\nsecond line tail', '新内容 tail', false, false,
+    [{ type: 'strong', children: ['新内容'] }, ' tail']);
+  assert.ok(patch);
+  assert.equal(apply(source, patch), '> **新内容** tail\r\n\r\nNext');
+});
+
+test('preview preserves underscore formatting when typed letters touch its outside edges', () => {
+  for (const [type, marker] of [['emphasis', '_'], ['strong', '__']] as const) {
+    const source = 'Before ' + marker + 'name' + marker + ' after';
+    const style = { type, children: ['name'] };
+    const left = buildPreviewTextPatch(source, 0, 'Before name after', 'Before Xname after', false, false,
+      ['Before X', style, ' after']);
+    assert.ok(left);
+    assert.equal(apply(source, left), 'Before &#88;' + marker + 'name' + marker + ' after');
+    const right = buildPreviewTextPatch(source, 0, 'Before name after', 'Before nameX after', false, false,
+      ['Before ', style, 'X after']);
+    assert.ok(right);
+    assert.equal(apply(source, right), 'Before ' + marker + 'name' + marker + '&#88; after');
+  }
+});
+
 test('Enter splits a styled paragraph with pending edits, restores delimiters and preserves the file line ending', () => {
   const source = '\uFEFF一段 **原文** _文字_\r\n\r\n另一段\r\n';
   const previous = '一段 原文 文字';
@@ -167,6 +217,23 @@ test('clear and rewrite an adjacent text leaf without changing the protected nod
   const rewrite = buildPreviewLeafPatch(parseMarkdownSnapshot(next), erased.leaf, ' 新后缀', false);
   assert.ok(rewrite);
   assert.equal(apply(next, rewrite.patch), '[原链接](other.md) 新后缀');
+});
+
+test('editing text around protected syntax preserves its quote and list continuation lines', () => {
+  const examples = [
+    ['\uFEFF> before [link](a)\r\n> plain end\r\n\r\nAfter', '\r\nplain end', '\r\n7plain end', '> plain end', '> 7plain end'],
+    ['- before `code`\n  plain end\n\nAfter', '\nplain end', '\n7plain end', '  plain end', '  7plain end'],
+    ['> **Start\n> two** [link](a) end', 'Start\ntwo', 'Start\ntwo7', '> two**', '> two7**'],
+  ];
+  for (const [source, previous, next, oldRaw, newRaw] of examples) {
+    const snapshot = parseMarkdownSnapshot(source);
+    const leaf = [...collectPreviewEdits(snapshot).leaves.values()].find(candidate => candidate.text === previous);
+    assert.ok(leaf);
+    const result = buildPreviewLeafPatch(snapshot, leaf, next, false);
+    assert.ok(result);
+    assert.equal(result.leaf.text, next);
+    assert.equal(apply(source, result.patch), source.replace(oldRaw, newRaw));
+  }
 });
 
 test('Enter continues a quote, nested list, and ordered task with their original markers', () => {

@@ -1,7 +1,7 @@
 import type { Nodes, Table, TableCell } from 'mdast';
 import { parseMarkdownSnapshot, type MarkdownSnapshot } from './markdown-snapshot.ts';
 import type { PreviewSourcePatch } from './preview-edit.ts';
-import { matchesPreviewInline, patchPreviewInline, type PreviewInlineText } from './preview-inline-text.ts';
+import { encodePreviewEdgeWhitespace, matchesPreviewInline, patchPreviewInline, type PreviewInlineText } from './preview-inline-text.ts';
 import { applyReaderMappedTextEdit, escapeReaderPlainText } from './reader-edit.ts';
 
 export interface EditablePreviewCell {
@@ -68,9 +68,9 @@ function tableAt(snapshot: MarkdownSnapshot, start: number): Table | undefined {
 }
 
 export function buildPreviewCellPatch(
-  source: string, target: EditablePreviewCell, value: string, math: boolean, inline?: PreviewInlineText,
+  source: string, target: EditablePreviewCell, text: string, math: boolean, inline?: PreviewInlineText,
 ): PreviewSourcePatch | null {
-  if (/[\r\n\u0000\uD800-\uDFFF]/u.test(value)) return null;
+  if (/[\r\n\u0000\uD800-\uDFFF]/u.test(text)) return null;
   const snapshot = parseMarkdownSnapshot(source, { math });
   const table = tableAt(snapshot, target.tableStart);
   const row = table?.children[target.row];
@@ -80,15 +80,16 @@ export function buildPreviewCellPatch(
       content.text !== target.text || cell?.position?.start.offset !== target.offset) return null;
 
   const { bomOffset } = snapshot;
-  const text = value.replace(/^[ \t]+|[ \t]+$/gu, '');
   const escape = (input: string) => {
     const escaped = escapeReaderPlainText(input);
     return math ? escaped.replace(/\$/gu, '\\$') : escaped;
   };
+  // The table parser consumes raw padding around cell contents.
+  const escapeCellText = () => encodePreviewEdgeWhitespace(escape(text));
   const patch = (start: number, end: number, insert: string) => ({
     from: start + bomOffset, to: end + bomOffset, expected: snapshot.body.slice(start, end), insert,
   });
-  const validate = (candidate: PreviewSourcePatch, expectedInline?: PreviewInlineText): boolean => {
+  const validate = (candidate: PreviewSourcePatch): boolean => {
     const nextSource = source.slice(0, candidate.from) + candidate.insert + source.slice(candidate.to);
     const nextTable = tableAt(parseMarkdownSnapshot(nextSource, { math }), target.tableStart);
     const nextRow = nextTable?.children[target.row];
@@ -99,7 +100,7 @@ export function buildPreviewCellPatch(
       nextRow.children.length === Math.max(row.children.length, target.column + 1) &&
       nextTable.align?.length === table.align?.length &&
       table.align?.every((alignment, index) => alignment === nextTable.align?.[index]) &&
-      (!expectedInline || nextCell && matchesPreviewInline(nextCell.children, expectedInline)));
+      (!inline || nextCell && matchesPreviewInline(nextCell.children, inline)));
   };
 
   let candidate: PreviewSourcePatch;
@@ -111,12 +112,13 @@ export function buildPreviewCellPatch(
     const trailingPipe = /\\*\|$/u.exec(raw)?.[0];
     let separator = trailingPipe && trailingPipe.length % 2 === 1 ? ' ' : ' | ';
     separator += ' | '.repeat(target.column - row.children.length);
-    candidate = patch(end, end, separator + escape(text) + ' |');
+    candidate = patch(end, end, separator + escapeCellText() + ' |');
   } else if (content.format) {
     if (target.offset === undefined) return null;
-    if (text === target.text) return patch(target.offset, target.offset, '');
-    const formatted = inline && patchPreviewInline(snapshot, cell.children, inline, math);
-    if (formatted && validate(formatted, inline)) return formatted;
+    if (text === target.text) return !inline || matchesPreviewInline(cell.children, inline)
+      ? patch(target.offset, target.offset, '') : null;
+    const formatted = inline && patchPreviewInline(snapshot, cell.children, inline, math, validate);
+    if (formatted) return formatted;
     const edit = applyReaderMappedTextEdit(source, bomOffset ? 3 : 0, {
       blockStart: target.offset, sourceText: target.text, replacement: text,
     }, { allowEncoded: true, encode: escape });
@@ -133,7 +135,7 @@ export function buildPreviewCellPatch(
     // For an explicitly empty cell, insert just inside its leading delimiter.
     const interior = start + Number(snapshot.body[start] === '|');
     const startsWithDelimiter = snapshot.body[start] === '|';
-    const escaped = escape(text);
+    const escaped = escapeCellText();
     const prefix = !text && !startsWithDelimiter ? '| ' : '';
     const suffix = !text && target.column + 1 === row.children.length && !snapshot.body.slice(start, end).trimEnd().endsWith('|')
       ? ' |' : '';

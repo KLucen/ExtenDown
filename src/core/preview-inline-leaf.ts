@@ -1,6 +1,7 @@
 import type { Heading, Nodes, Paragraph, PhrasingContent, TableCell } from 'mdast';
 import { parseMarkdownSnapshot, type MarkdownSnapshot } from './markdown-snapshot.ts';
 import type { PreviewSourcePatch } from './preview-edit.ts';
+import { encodePreviewEdgeWhitespace, replacePreviewInlineLines } from './preview-inline-text.ts';
 import { escapeReaderPlainText } from './reader-edit.ts';
 
 type InlineBlock = Heading | Paragraph | TableCell;
@@ -77,8 +78,7 @@ function shape(nodes: readonly PhrasingContent[], source: string): InlinePart[] 
 
 export function buildPreviewLeafPatch(snapshot: MarkdownSnapshot, target: EditablePreviewLeaf, text: string, math: boolean):
   { patch: PreviewSourcePatch; leaf: EditablePreviewLeaf } | null {
-  const lineEndings = (value: string) => value.match(/\r\n|\r|\n/gu)?.join('') ?? '';
-  if (/[\u0000\uD800-\uDFFF]/u.test(text) || lineEndings(text) !== lineEndings(target.text)) return null;
+  if (/[\u0000\uD800-\uDFFF]/u.test(text)) return null;
   const block = blockAt(snapshot.root, target.blockStart);
   if (!block) return null;
   const current = previewInlineLeaves(block).find(leaf => leaf.offset === target.offset && leaf.end === target.end);
@@ -101,13 +101,16 @@ export function buildPreviewLeafPatch(snapshot: MarkdownSnapshot, target: Editab
   const from = target.offset + snapshot.bomOffset;
   const to = target.end + snapshot.bomOffset;
   const raw = snapshot.source.slice(from, to);
-  const escaped = (snapshot.source[to] === '[' ? escapeReaderPlainText(text).replace(/!$/u, '\\!') :
-    escapeReaderPlainText(text));
-  const literal = math ? escaped.replace(/\$/gu, '\\$') : escaped;
+  const escape = (value: string) => {
+    const plain = escapeReaderPlainText(value);
+    const escaped = snapshot.source[to] === '[' ? plain.replace(/!$/u, '\\!') : plain;
+    return math ? escaped.replace(/\$/gu, '\\$') : escaped;
+  };
+  const literal = replacePreviewInlineLines(raw, target.text, text, escape);
   // Entity-encode edge whitespace when Markdown would trim it or treat it as
   // a hard break. The live DOM still reflects exactly what the user typed.
-  const padded = literal.replace(/^[ \t]+|[ \t]+$/gu, match =>
-    match.replace(/ /gu, '&#32;').replace(/\t/gu, '&#9;'));
+  const padded = replacePreviewInlineLines(raw, target.text, text, value => encodePreviewEdgeWhitespace(escape(value)));
+  if (literal === null || padded === null) return null;
   for (const insert of new Set([literal, padded])) {
     const next = parseMarkdownSnapshot(snapshot.source.slice(0, from) + insert + snapshot.source.slice(to), { math });
     const parsed = blockAt(next.root, target.blockStart, block.type);

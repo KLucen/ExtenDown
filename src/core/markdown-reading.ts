@@ -3,7 +3,7 @@ import type { Html as MdastHtml, Root as MdastRoot } from 'mdast';
 import type { Options as SanitizeSchema } from 'rehype-sanitize';
 import { parseMarkdownSnapshot, type MarkdownSnapshot } from './markdown-snapshot.ts';
 
-export type UnsupportedMarkdownExtension = 'display-math' | 'wiki-link' | 'directive';
+export type UnsupportedMarkdownExtension = 'wiki-link' | 'directive';
 
 export { findVisibleTextMatches, type TextMatch } from './visible-text-search.ts';
 
@@ -15,6 +15,10 @@ const READING_HTML_TAGS = [
   'u', 'ul', 'var', 'wbr',
 ] as const;
 const SAFE_HTML_TAGS = new Set<string>(READING_HTML_TAGS);
+const RAW_HTML_TAGS = [
+  'article', 'aside', 'center', 'div', 'figcaption', 'figure', 'footer', 'header', 'main', 'nav',
+] as const;
+const EXTENDED_HTML_TAGS = new Set<string>(RAW_HTML_TAGS);
 const DANGEROUS_HTML_TAGS = new Set([
   'audio', 'base', 'body', 'embed', 'form', 'frame', 'frameset', 'head', 'html', 'iframe',
   'link', 'meta', 'noscript', 'object', 'picture', 'script', 'source', 'style', 'svg',
@@ -27,10 +31,10 @@ const DENIED_VOID_HTML_TAGS = new Set([
 const DANGEROUS_PLACEHOLDER_HTML = '<mermarkd-dangerous-html></mermarkd-dangerous-html>';
 const UNSUPPORTED_PLACEHOLDER_TAG = 'mermarkd-unsupported-html';
 const UNSUPPORTED_EXTENSION_ORDER: readonly UnsupportedMarkdownExtension[] = [
-  'display-math', 'wiki-link', 'directive',
+  'wiki-link', 'directive',
 ];
 export const readingSanitizeSchema: SanitizeSchema = {
-  tagNames: [...READING_HTML_TAGS],
+  tagNames: [...READING_HTML_TAGS, ...RAW_HTML_TAGS],
   clobberPrefix: 'mermarkd-user-content-',
   protocols: {
     href: ['http', 'https', 'mailto'],
@@ -41,6 +45,7 @@ export const readingSanitizeSchema: SanitizeSchema = {
     a: ['href', 'title', 'id', 'ariaLabel', ['className', 'data-footnote-backref']],
     blockquote: ['cite'],
     code: [['className', /^language-/]],
+    div: [['align', 'left', 'center', 'right', 'justify']],
     del: ['cite'],
     details: ['open'],
     img: ['alt', 'src', 'title'],
@@ -77,7 +82,16 @@ function htmlPlaceholder(tagName: string, dangerous: boolean, position: Element[
   };
 }
 
-function applyHtmlPolicy(parent: HastRoot | Element, footnotes = false): void {
+function safeHtmlTag(tagName: string, allowRawHtml: boolean): boolean {
+  return SAFE_HTML_TAGS.has(tagName) || allowRawHtml && EXTENDED_HTML_TAGS.has(tagName);
+}
+
+function safeTextAlignment(style: unknown): string | undefined {
+  if (typeof style !== 'string') return undefined;
+  return /^text-align\s*:\s*(left|center|right|justify)\s*;?$/iu.exec(style.trim())?.[1].toLowerCase();
+}
+
+function applyHtmlPolicy(parent: HastRoot | Element, allowRawHtml: boolean, footnotes = false): void {
   const children = parent.children as RootContent[];
   for (let index = 0; index < children.length; index += 1) {
     const child = children[index];
@@ -93,7 +107,7 @@ function applyHtmlPolicy(parent: HastRoot | Element, footnotes = false): void {
     }
     const footnoteSection = tagName === 'section' && !child.position &&
       Array.isArray(child.properties.className) && child.properties.className.includes('footnotes');
-    if (!SAFE_HTML_TAGS.has(tagName) || (tagName === 'section' && !footnoteSection)) {
+    if (!safeHtmlTag(tagName, allowRawHtml) || (tagName === 'section' && !footnoteSection)) {
       children[index] = htmlPlaceholder(tagName, DANGEROUS_HTML_TAGS.has(tagName), child.position);
       continue;
     }
@@ -102,6 +116,11 @@ function applyHtmlPolicy(parent: HastRoot | Element, footnotes = false): void {
     if (tagName === 'span') {
       delete child.properties.className;
       delete child.properties.role;
+    }
+    if (allowRawHtml && tagName === 'div') {
+      const alignment = safeTextAlignment(child.properties.style);
+      if (alignment) child.properties.align = alignment;
+      delete child.properties.style;
     }
     const generatedReference = tagName === 'a' && child.properties.dataFootnoteRef === '' &&
       typeof child.properties.id === 'string' && child.properties.id.startsWith('extendown:note-fnref-') &&
@@ -115,13 +134,13 @@ function applyHtmlPolicy(parent: HastRoot | Element, footnotes = false): void {
       delete child.properties.ariaLabel;
       if (tagName === 'a') delete child.properties.className;
     }
-    applyHtmlPolicy(child, footnotes || footnoteSection);
+    applyHtmlPolicy(child, allowRawHtml, footnotes || footnoteSection);
   }
 }
 
 /** Rehype transformer used after rehype-raw and before rehype-sanitize. */
-export function rehypeReadingHtmlPolicy() {
-  return (tree: HastRoot) => applyHtmlPolicy(tree);
+export function rehypeReadingHtmlPolicy({ allowRawHtml = false }: { readonly allowRawHtml?: boolean } = {}) {
+  return (tree: HastRoot) => applyHtmlPolicy(tree, allowRawHtml);
 }
 
 interface MutableMdastNode {
@@ -197,8 +216,8 @@ function htmlTagTokens(value: string): readonly HtmlTagToken[] {
   return tokens;
 }
 
-function deniedHtmlKind(tagName: string): DeniedHtmlKind | null {
-  if (SAFE_HTML_TAGS.has(tagName)) return null;
+function deniedHtmlKind(tagName: string, allowRawHtml: boolean): DeniedHtmlKind | null {
+  if (safeHtmlTag(tagName, allowRawHtml)) return null;
   return DANGEROUS_HTML_TAGS.has(tagName) ? 'dangerous' : 'unsupported';
 }
 
@@ -207,8 +226,8 @@ function closeDeniedContainer(stack: DeniedHtmlContainer[], tagName: string): vo
   if (matchingIndex >= 0) stack.splice(matchingIndex);
 }
 
-function applyDeniedTagToken(stack: DeniedHtmlContainer[], token: HtmlTagToken): DeniedHtmlKind | null {
-  const kind = deniedHtmlKind(token.tagName);
+function applyDeniedTagToken(stack: DeniedHtmlContainer[], token: HtmlTagToken, allowRawHtml: boolean): DeniedHtmlKind | null {
+  const kind = deniedHtmlKind(token.tagName, allowRawHtml);
   if (!kind) return null;
   if (token.closing) closeDeniedContainer(stack, token.tagName);
   else if (!DENIED_VOID_HTML_TAGS.has(token.tagName)) stack.push({ tagName: token.tagName });
@@ -221,22 +240,22 @@ function deniedPlaceholderHtml(tagName: string, kind: DeniedHtmlKind): string {
     : `<${UNSUPPORTED_PLACEHOLDER_TAG}>${tagName}</${UNSUPPORTED_PLACEHOLDER_TAG}>`;
 }
 
-function rewriteDeniedHtml(value: string, stack: DeniedHtmlContainer[]): string {
+function rewriteDeniedHtml(value: string, stack: DeniedHtmlContainer[], allowRawHtml: boolean): string {
   const parts: string[] = [];
   let cursor = 0;
 
   for (const token of htmlTagTokens(value)) {
     if (stack.length > 0) {
       cursor = token.end;
-      applyDeniedTagToken(stack, token);
+      applyDeniedTagToken(stack, token, allowRawHtml);
       continue;
     }
-    const kind = deniedHtmlKind(token.tagName);
+    const kind = deniedHtmlKind(token.tagName, allowRawHtml);
     if (!kind) continue;
 
     parts.push(value.slice(cursor, token.start), deniedPlaceholderHtml(token.tagName, kind));
     cursor = token.end;
-    applyDeniedTagToken(stack, token);
+    applyDeniedTagToken(stack, token, allowRawHtml);
   }
 
   if (stack.length === 0) parts.push(value.slice(cursor));
@@ -246,13 +265,14 @@ function rewriteDeniedHtml(value: string, stack: DeniedHtmlContainer[]): string 
 function applyPreRawHtmlPolicy(
   parent: MutableMdastNode,
   deniedContainers: DeniedHtmlContainer[] = [],
+  allowRawHtml = false,
 ): void {
   if (!parent.children) return;
   const safeChildren: MutableMdastNode[] = [];
 
   for (const child of parent.children) {
     if (child.type === 'html' && typeof child.value === 'string') {
-      const safeHtml = rewriteDeniedHtml(child.value, deniedContainers);
+      const safeHtml = rewriteDeniedHtml(child.value, deniedContainers, allowRawHtml);
       if (safeHtml) {
         child.value = safeHtml;
         safeChildren.push(child);
@@ -262,7 +282,7 @@ function applyPreRawHtmlPolicy(
 
     if (child.children) {
       const beganInsideDeniedContainer = deniedContainers.length > 0;
-      applyPreRawHtmlPolicy(child, deniedContainers);
+      applyPreRawHtmlPolicy(child, deniedContainers, allowRawHtml);
       if (!beganInsideDeniedContainer || child.children.length > 0) safeChildren.push(child);
       continue;
     }
@@ -278,8 +298,8 @@ function applyPreRawHtmlPolicy(
  * construction. Doing this first prevents foster parenting from moving text or
  * resource nodes out of dangerous or unsupported containers.
  */
-export function remarkReadingDangerousHtmlPolicy() {
-  return (tree: MdastRoot) => applyPreRawHtmlPolicy(tree as unknown as MutableMdastNode);
+export function remarkReadingDangerousHtmlPolicy({ allowRawHtml = false }: { readonly allowRawHtml?: boolean } = {}) {
+  return (tree: MdastRoot) => applyPreRawHtmlPolicy(tree as unknown as MutableMdastNode, [], allowRawHtml);
 }
 
 interface SourceTextSpan {
@@ -330,14 +350,12 @@ export function extensionsFromSnapshot(snapshot: MarkdownSnapshot): readonly Uns
   const found = new Set<UnsupportedMarkdownExtension>();
   const normalized = snapshot.body;
   const spans = markdownTextSpans(normalized, snapshot.root);
-  let mathDelimiterCount = 0;
 
   const lineExpression = /([^\r\n]*)(\r\n|\r|\n|$)/g;
   for (let match = lineExpression.exec(normalized); match && match[0]; match = lineExpression.exec(normalized)) {
     const line = match[1];
     const firstContent = line.search(/\S/);
     if (firstContent < 0 || !positionBelongsToText(spans, match.index + firstContent)) continue;
-    if (line.trim() === '$$') mathDelimiterCount += 1;
     if (/^ {0,3}:::[A-Za-z][\w-]*(?:\s+.*|\{.*\})?$/.test(line) ||
         /^ {0,3}::[A-Za-z][\w-]*(?:\[[^\]\r\n]*\])?(?:\{[^\r\n]*\})?\s*$/.test(line)) {
       found.add('directive');
@@ -351,6 +369,5 @@ export function extensionsFromSnapshot(snapshot: MarkdownSnapshot): readonly Uns
     }
   }
 
-  if (mathDelimiterCount >= 2) found.add('display-math');
   return UNSUPPORTED_EXTENSION_ORDER.filter((kind) => found.has(kind));
 }

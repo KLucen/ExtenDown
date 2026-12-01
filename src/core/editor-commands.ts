@@ -29,6 +29,28 @@ export interface EditorCommand extends CommandDescription {
 
 export type ShortcutOverrides = Readonly<Record<string, string | null>>;
 
+export type EditorFormattingActionId =
+  | 'format.bold'
+  | 'format.italic'
+  | 'format.underline'
+  | 'format.strike'
+  | 'format.highlight'
+  | 'format.inline-code'
+  | 'format.link';
+
+export const EDITOR_FORMATTING_ACTIONS: Readonly<Record<EditorFormattingActionId, {
+  readonly label: string;
+  readonly glyph: string;
+}>> = {
+  'format.bold': { label: '粗体', glyph: 'B' },
+  'format.italic': { label: '斜体', glyph: 'I' },
+  'format.underline': { label: '下划线', glyph: 'U̲' },
+  'format.strike': { label: '删除线', glyph: 'S̶' },
+  'format.highlight': { label: '高亮', glyph: '▰' },
+  'format.inline-code': { label: '行内代码', glyph: '</>' },
+  'format.link': { label: '链接', glyph: '↗' },
+};
+
 function command<Id extends string>(id: Id, label: string, category: string, aliases: string,
   defaultShortcut?: CommandDescription['defaultShortcut'], scope: CommandDescription['scope'] = 'app') {
   return { id, label, category, aliases, defaultShortcut, scope };
@@ -64,6 +86,8 @@ export const EDITOR_COMMANDS = {
   'app.script-history': command('app.script-history', '查看插件命令记录', app, 'script history'),
   'format.bold': command('format.bold', '粗体', format, 'bold 加粗', 'Mod+B', 'source'),
   'format.italic': command('format.italic', '斜体', format, 'italic', 'Mod+I', 'source'),
+  'format.underline': command('format.underline', '下划线', format, 'underline 下划线', undefined, 'source'),
+  'format.highlight': command('format.highlight', '高亮', format, 'highlight 标记', undefined, 'source'),
   'format.link': command('format.link', '插入链接', format, 'link 超链接', 'Mod+K', 'source'),
   'format.strike': command('format.strike', '删除线', format, 'strikethrough', undefined, 'source'),
   'format.inline-code': command('format.inline-code', '行内代码', format, 'inline code', undefined, 'source'),
@@ -177,6 +201,8 @@ export function buildSourceCommandPatch(id: EditorCommandId, source: string, sel
       const after = source.slice(end).match(/^\*+/u)?.[0].length ?? 0;
       return wrap('*', '*', before % 2 === 1 && after % 2 === 1);
     }
+    case 'format.underline': return wrap('<u>', '</u>');
+    case 'format.highlight': return wrap('==');
     case 'format.strike': return wrap('~~');
     case 'format.inline-code': {
       let longest = 0;

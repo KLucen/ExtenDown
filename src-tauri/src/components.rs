@@ -18,7 +18,6 @@ const MAX_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: usize = MAX_ASSET_BYTES as usize + 64 * 1024;
 const COMPONENTS_DIR: &str = "extendown-components";
 const SELECTIONS: &str = "selection.ini";
-const INITIAL_INSTALL_MARKER: &str = "download-selected=1";
 const RELEASE_PATH: &str = "/KLucen/ExtendownPlugin/releases/download/";
 const NETWORK_ERROR: &str = "无法从 GitHub 下载官方组件，请检查网络后重试。";
 const MISSING_ERROR: &str = "GitHub 暂无适用于当前版本的官方组件。";
@@ -59,7 +58,6 @@ struct ComponentState {
     active: Option<ActiveComponent>,
     worker_running: bool,
     errors: BTreeMap<String, &'static str>,
-    startup_error: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -72,7 +70,6 @@ enum ComponentAction {
 struct ComponentJob {
     id: String,
     action: ComponentAction,
-    installer_selected: bool,
 }
 
 struct ActiveComponent {
@@ -94,7 +91,6 @@ pub struct ComponentSnapshot {
     pending: Vec<String>,
     operations: BTreeMap<String, ComponentOperation>,
     errors: BTreeMap<String, &'static str>,
-    startup_error: Option<&'static str>,
 }
 
 impl ComponentState {
@@ -138,7 +134,6 @@ impl ComponentState {
             pending: self.selected.difference(&self.installed).cloned().collect(),
             operations,
             errors: self.errors.clone(),
-            startup_error: self.startup_error,
         }
     }
 
@@ -343,7 +338,6 @@ impl ComponentStore {
                 active: None,
                 worker_running: false,
                 errors: BTreeMap::new(),
-                startup_error: None,
             }),
         }
     }
@@ -410,33 +404,23 @@ impl ComponentStore {
             .map_err(|_| WRITE_ERROR)
     }
 
-    fn schedule_initial_selection(&self) -> bool {
+    fn schedule_selected_components(&self) -> bool {
         let mut state = self
             .state
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        let path = self.root.join(SELECTIONS);
-        let contents = crate::document::bounded_read(&path, 4096)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .unwrap_or_default();
-        if !contents.lines().any(|line| line == INITIAL_INSTALL_MARKER) {
-            return false;
-        }
-        if let Err(error) = self.save_selection(&state.selected) {
-            state.startup_error = Some(error);
-            state.revision += 1;
-            return false;
-        }
         let jobs = state
             .selected
             .difference(&state.installed)
+            .filter(|id| !state.is_running(id) && !state.queued.iter().any(|job| job.id == **id))
             .cloned()
             .collect::<Vec<_>>();
+        if jobs.is_empty() {
+            return false;
+        }
         state.queued.extend(jobs.into_iter().map(|id| ComponentJob {
             id,
             action: ComponentAction::Install,
-            installer_selected: true,
         }));
         state.revision += 1;
         state.start_worker()
@@ -458,11 +442,7 @@ impl ComponentStore {
             return Ok((state.snapshot(), false));
         }
         state.errors.remove(&id);
-        state.queued.push_back(ComponentJob {
-            id,
-            action,
-            installer_selected: false,
-        });
+        state.queued.push_back(ComponentJob { id, action });
         state.revision += 1;
         let start = state.start_worker();
         Ok((state.snapshot(), start))
@@ -480,10 +460,7 @@ impl ComponentStore {
             .state
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        while let Some(job) = state.queued.pop_front() {
-            if job.installer_selected && !state.selected.contains(&job.id) {
-                continue;
-            }
+        if let Some(job) = state.queued.pop_front() {
             let id = job.id.clone();
             let action = job.action;
             let (abort, registration) = AbortHandle::new_pair();
@@ -736,12 +713,12 @@ pub async fn cancel_official_component_installation(
     .map_err(|_| WRITE_ERROR)?
 }
 
-pub fn start_initial_installations(app: &tauri::AppHandle) {
+pub fn restore_selected_components(app: &tauri::AppHandle) {
     let Some(store) = app.state::<InstalledComponents>().0.clone() else {
         return;
     };
     store.prune_obsolete_assets();
-    if store.schedule_initial_selection() {
+    if store.schedule_selected_components() {
         tauri::async_runtime::spawn(run_queue(app.clone(), store));
     }
 }
@@ -963,16 +940,15 @@ mod tests {
     }
 
     #[test]
-    fn initial_installer_choices_are_queued_once_and_cancelled_before_start() {
+    fn selected_outdated_components_are_queued_without_changing_the_saved_choices() {
         let (root, store) = fixture();
-        fs::write(
-            root.path().join(SELECTIONS),
-            "[components]\r\npdf=1\r\nimages=0\r\n[installer]\r\ndownload-selected=1\r\n",
-        )
-        .unwrap();
+        let selection = "[components]\r\npdf=1\r\nimages=1\r\n";
+        fs::write(root.path().join(SELECTIONS), selection).unwrap();
+        fs::write(root.path().join("assets/pdf.js"), b"previous release").unwrap();
         let reopened = ComponentStore::new(store.inventory, root.path().to_owned());
-        assert!(reopened.schedule_initial_selection());
-        assert!(!reopened.schedule_initial_selection());
+        assert_eq!(reopened.snapshot().installed, ["images"]);
+        assert!(reopened.schedule_selected_components());
+        assert!(!reopened.schedule_selected_components());
         assert_eq!(
             reopened.snapshot().operations["pdf"].action,
             ComponentAction::Install
@@ -983,8 +959,7 @@ mod tests {
         assert!(!started);
         assert_eq!(snapshot.operations.len(), 1);
         let persisted = fs::read_to_string(root.path().join(SELECTIONS)).unwrap();
-        assert!(persisted.contains("pdf=1"));
-        assert!(!persisted.contains("download-selected=1"));
+        assert_eq!(persisted, selection);
 
         let cancelled = reopened.cancel_installation("pdf").unwrap();
         assert!(cancelled.operations.is_empty());
@@ -995,6 +970,33 @@ mod tests {
                 .unwrap()
                 .contains("pdf=0")
         );
+    }
+
+    #[test]
+    fn interrupted_startup_retries_on_next_launch_and_reuses_repaired_assets() {
+        let (root, store) = fixture();
+        fs::write(root.path().join(SELECTIONS), "[components]\r\npdf=1\r\n").unwrap();
+        let reopened = ComponentStore::new(store.inventory, root.path().to_owned());
+        assert!(reopened.schedule_selected_components());
+        let (_, _, _, _) = reopened.start_next().unwrap();
+        assert_eq!(reopened.finish_job(Err(NETWORK_ERROR)).pending, ["pdf"]);
+
+        let retry = ComponentStore::new(reopened.inventory, root.path().to_owned());
+        assert!(retry.schedule_selected_components());
+        let (_, _, _, _) = retry.start_next().unwrap();
+        let snapshot = retry.finish_job(Ok(vec![
+            (root.path().join("assets/pdf.js"), b"PDF exporter".to_vec()),
+            (
+                root.path().join("assets/raster.js"),
+                b"raster renderer".to_vec(),
+            ),
+        ]));
+        assert_eq!(snapshot.installed, ["pdf"]);
+        assert!(snapshot.pending.is_empty());
+
+        let verified = ComponentStore::new(retry.inventory, root.path().to_owned());
+        assert_eq!(verified.snapshot().installed, ["pdf"]);
+        assert!(!verified.schedule_selected_components());
     }
 
     #[test]
@@ -1034,11 +1036,11 @@ mod tests {
         fs::remove_file(&raster).unwrap();
         fs::write(
             root.path().join(SELECTIONS),
-            "[components]\r\npdf=1\r\nimages=1\r\n[installer]\r\ndownload-selected=1\r\n",
+            "[components]\r\npdf=1\r\nimages=1\r\n",
         )
         .unwrap();
         let reopened = ComponentStore::new(store.inventory, root.path().to_owned());
-        assert!(reopened.schedule_initial_selection());
+        assert!(reopened.schedule_selected_components());
         let (running, _, _, snapshot) = reopened.start_next().unwrap();
         assert_eq!(running, "images");
         assert!(!snapshot.operations["pdf"].running);

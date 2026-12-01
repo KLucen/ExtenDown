@@ -12,7 +12,8 @@ import typescript from 'highlight.js/lib/languages/typescript';
 import xml from 'highlight.js/lib/languages/xml';
 import type { Nodes } from 'mdast';
 import type { MarkdownSnapshot } from '../markdown-snapshot.ts';
-import { extraLanguagesExtension, mathMarkdownExtension } from './builtin.ts';
+import { renderMath } from './math-engine.ts';
+import { extraLanguagesExtension } from './builtin.ts';
 import type { MarkdownExtensionContribution } from './contracts.ts';
 
 export interface ReadingOptions {
@@ -20,8 +21,8 @@ export interface ReadingOptions {
   readonly highlightCode?: boolean;
 }
 
-export function hasMathExtension(options: ReadingOptions): boolean {
-  return options.extensions?.some(extension => extension.id === mathMarkdownExtension.id) ?? false;
+export function hasRawHtmlExtension(options: ReadingOptions): boolean {
+  return options.extensions?.some(extension => extension.rawHtml) ?? false;
 }
 
 for (const [language, definition] of Object.entries({ bash, css, javascript, json, python, rust, sql, typescript, xml })) {
@@ -43,6 +44,8 @@ export function loadAdditionalLanguages(): Promise<void> {
 
 export const READING_EXTENSION_CSS = [
   'math[display="block"]{overflow-x:auto;margin:1em 0}',
+  '.markdown-body em,.markdown-body i{font-style:oblique 12deg;font-synthesis:style}',
+  '.markdown-body mark{padding:.06em .16em;color:#29230d;background:#f2d56c;border-radius:2px}',
   'pre code .hljs-keyword,pre code .hljs-selector-tag,pre code .hljs-literal{color:var(--syntax-keyword,#8b3488);font-weight:600}',
   'pre code .hljs-string,pre code .hljs-attr,pre code .hljs-regexp{color:var(--syntax-string,#146b48)}',
   'pre code .hljs-number,pre code .hljs-built_in,pre code .hljs-title{color:var(--syntax-number,#245e97)}',
@@ -51,18 +54,7 @@ export const READING_EXTENSION_CSS = [
 
 const MAX_HIGHLIGHT_LENGTH = 40_000;
 
-let mathRenderer: typeof import('./math-engine.ts').renderMath | undefined;
-let mathLoad: Promise<void> | undefined;
-
-export function loadMathRenderer(): Promise<void> {
-  mathLoad ??= import('./math-engine.ts').then(module => {
-    mathRenderer = module.renderMath;
-  }).catch(error => {
-    mathLoad = undefined;
-    throw error;
-  });
-  return mathLoad;
-}
+const mathRenderer = renderMath;
 
 function highlightedNode(node: Root['children'][number] | ElementContent): ElementContent[] {
   if (node.type === 'text') return [{ type: 'text', value: node.value }];
@@ -94,16 +86,14 @@ function highlight(parent: Element, remaining: number, extra: boolean): number {
 
 export function applyReadingExtensions(root: Root, snapshot: MarkdownSnapshot, options: ReadingOptions): Root {
   const equations = new Map<number, { readonly source: string; readonly display: boolean }>();
-  if (hasMathExtension(options)) {
-    const collect = (node: Nodes): void => {
-      if (node.type === 'inlineMath' || node.type === 'math') {
-        const offset = node.position?.start.offset;
-        if (offset !== undefined) equations.set(offset, { source: node.value, display: node.type === 'math' });
-      }
-      if ('children' in node) node.children.forEach(collect);
-    };
-    collect(snapshot.root);
-  }
+  const collect = (node: Nodes): void => {
+    if (node.type === 'inlineMath' || node.type === 'math') {
+      const offset = node.position?.start.offset;
+      if (offset !== undefined) equations.set(offset, { source: node.value, display: node.type === 'math' });
+    }
+    if ('children' in node) node.children.forEach(collect);
+  };
+  collect(snapshot.root);
   let mathBudget = 256;
   let highlightBudget = 200_000;
   const extra = options.extensions?.some(extension => extension.id === extraLanguagesExtension.id) ?? false;

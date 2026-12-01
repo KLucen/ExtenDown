@@ -26,7 +26,7 @@ export function validateScriptPlugin(value: unknown): ScriptPlugin {
   if (!manifest.id.includes('.') || /^(?:core|org\.extendown)(?:\.|$)/u.test(manifest.id) ||
       manifest.contributes.length > 20 ||
       manifest.contributes.some(id => id !== manifest.id && !id.startsWith(`${manifest.id}.`))) {
-    throw new PluginValidationError('命令插件须使用自己的命名空间，并声明最多 20 个本命名空间内的命令。');
+    throw new PluginValidationError('插件须使用自己的命名空间，并声明最多 20 个本命名空间内的命令。');
   }
   const permissions = new Set(manifest.permissions);
   if (permissions.size !== manifest.permissions.length ||

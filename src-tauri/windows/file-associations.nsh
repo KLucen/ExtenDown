@@ -5,6 +5,7 @@
 
 !macro NSIS_HOOK_POSTINSTALL
   !insertmacro ExtendownMigrateComponents
+  !insertmacro ExtendownInstallSelectedComponents
   WriteRegStr SHCTX "Software\Classes\${EXTENDOWN_PROG_ID}" "" "ExtenDown Markdown document"
   WriteRegStr SHCTX "Software\Classes\${EXTENDOWN_PROG_ID}\DefaultIcon" "" '$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0'
   WriteRegStr SHCTX "Software\Classes\${EXTENDOWN_PROG_ID}\shell\open\command" "" '$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\"'

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildPreviewProjection, resolvePreviewFragment } from '../src/core/preview-projection.ts';
-import { extraLanguagesExtension, mathMarkdownExtension } from '../src/core/plugins/builtin.ts';
-import { loadAdditionalLanguages, loadMathRenderer } from '../src/core/plugins/reading-extensions.ts';
+import { extraLanguagesExtension } from '../src/core/plugins/builtin.ts';
+import { builtinRawHtmlModule } from '../src/core/plugins/raw-html.ts';
+import { PluginRegistry } from '../src/core/plugins/registry.ts';
+import { loadAdditionalLanguages } from '../src/core/plugins/reading-extensions.ts';
 import { markdownAnchorLine, offsetAtLine } from '../src/demo/workspace-links.ts';
 
 function elements(root) {
@@ -61,8 +63,7 @@ test('workspace links locate the matching heading after loading a document with 
   assert.equal(markdownAnchorLine(source, 'missing'), undefined);
 });
 
-test('the optional math module adds MathML only for parsed Markdown formulas', async () => {
-  await loadMathRenderer();
+test('math formulas render as a core feature without a plugin', () => {
   const source = [
     'Inline $x^2$',
     ['$$', '\\frac{1}{x}', '$$'].join('\n'),
@@ -70,18 +71,37 @@ test('the optional math module adds MathML only for parsed Markdown formulas', a
     ['~~~text', '$x^2$', '~~~'].join('\n'),
     String.raw`$\href{javascript:alert(1)}{y}$`,
   ].join('\n\n');
-  const core = buildPreviewProjection(source);
-  assert.ok(core.unsupportedExtensions.includes('display-math'));
-  assert.ok(!elements(core.renderTree).some(node => node.tagName === 'math'));
-  const active = buildPreviewProjection(source, { extensions: [mathMarkdownExtension] });
-  const tags = elements(active.renderTree);
+  const preview = buildPreviewProjection(source);
+  const tags = elements(preview.renderTree);
   const equations = tags.filter(node => node.tagName === 'math');
   assert.equal(equations.length, 3);
   assert.equal(equations.filter(node => node.properties.display === 'block').length, 1);
   assert.ok(tags.some(node => node.tagName === 'mfrac'));
   assert.ok(tags.some(node => node.tagName === 'msup'));
   assert.ok(!tags.some(node => 'href' in node.properties));
-  assert.doesNotMatch(JSON.stringify(active.renderTree), /RAW_MARKUP/);
+  assert.doesNotMatch(JSON.stringify(preview.renderTree), /RAW_MARKUP/);
+  assert.ok(!preview.unsupportedExtensions.includes('display-math'));
+});
+
+test('==highlight== syntax renders as mark and remains safe inside preview projection', () => {
+  const preview = buildPreviewProjection('这是 ==重要内容==。');
+  const mark = elements(preview.renderTree).find(node => node.tagName === 'mark');
+  assert.ok(mark);
+  assert.equal(mark.children[0].value, '重要内容');
+});
+
+test('the optional HTML plugin renders allowlisted block tags and filters unsafe content', () => {
+  const source = '<div align="center" onclick="alert(1)">安全 <strong>正文</strong></div>\n\n<script>SECRET</script>';
+  const registry = new PluginRegistry();
+  assert.equal(registry.activate(builtinRawHtmlModule), true);
+  const preview = buildPreviewProjection(source, { extensions: registry.list('markdown') });
+  const tags = elements(preview.renderTree);
+  const div = tags.find(node => node.tagName === 'div');
+  assert.ok(div);
+  assert.equal(div.properties.align, 'center');
+  assert.ok(!('onclick' in div.properties));
+  assert.ok(tags.every(node => node.tagName !== 'script'));
+  assert.doesNotMatch(JSON.stringify(preview.renderTree), /SECRET/);
 });
 
 test('code fences highlight selected languages and keep unsupported code literal', () => {

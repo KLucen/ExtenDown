@@ -1,4 +1,5 @@
 import type { PluginKind, PluginManifest, PluginPermission, ThemeContribution, ThemeTokens } from './contracts.ts';
+import { EDITOR_FORMATTING_ACTIONS } from '../editor-commands.ts';
 
 const ID_PATTERN = /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/u;
 const VERSION_PATTERN = /^(?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})$/u;
@@ -72,10 +73,20 @@ export function validatePluginManifest(value: unknown): PluginManifest {
   const entry = stringValue(object.entry, 'entry');
   validateEntry(entry);
   const contributes = stringList(object.contributes, 'contributes');
-  if (contributes.length === 0 || contributes.some(id => !/^(?:[a-z-]+:)?[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/u.test(id))) {
+  if (contributes.some(id => !/^(?:[a-z-]+:)?[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/u.test(id))) {
     throw new PluginValidationError('contributes 须包含有效的贡献 ID。');
   }
   if (new Set(contributes).size !== contributes.length) throw new PluginValidationError('contributes 不能包含重复 ID。');
+  const formattingToolbar = object.formattingToolbar === undefined
+    ? undefined : stringList(object.formattingToolbar, 'formattingToolbar');
+  if (formattingToolbar && (kind !== 'command' || formattingToolbar.length === 0 ||
+      formattingToolbar.some(action => !Object.hasOwn(EDITOR_FORMATTING_ACTIONS, action)) ||
+      new Set(formattingToolbar).size !== formattingToolbar.length)) {
+    throw new PluginValidationError('formattingToolbar 只能包含不重复的受支持正文格式命令。');
+  }
+  if (contributes.length === 0 && !formattingToolbar?.length) {
+    throw new PluginValidationError('插件须至少声明一个命令或正文格式工具栏。');
+  }
   const commandLabels = object.commandLabels === undefined ? undefined : record(object.commandLabels, 'commandLabels');
   if (commandLabels && (kind !== 'command' || Object.keys(commandLabels).length > contributes.length ||
       Object.entries(commandLabels).some(([commandId, label]) =>
@@ -104,6 +115,7 @@ export function validatePluginManifest(value: unknown): PluginManifest {
     entry,
     contributes,
     ...(commandLabels ? { commandLabels: { ...commandLabels } as Record<string, string> } : {}),
+    ...(formattingToolbar ? { formattingToolbar: formattingToolbar as PluginManifest['formattingToolbar'] } : {}),
     permissions: [...object.permissions] as PluginPermission[],
     dependencies,
   };

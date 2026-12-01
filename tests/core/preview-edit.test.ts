@@ -271,11 +271,11 @@ test('same-source consumers share the parsed snapshot across consecutive revisio
   const source = '# title\n\n$x$';
   const base = parseMarkdownSnapshot(source);
   const math = parseMarkdownSnapshot(source, { math: true });
-  assert.notEqual(base, math);
+  assert.equal(base, math);
   assert.equal(parseMarkdownSnapshot(source), base);
   parseMarkdownSnapshot(source + ' edit');
   assert.equal(parseMarkdownSnapshot(source), base);
-  assert.equal(parseMarkdownSnapshot(source, { math: true }), math);
+  assert.equal(parseMarkdownSnapshot(source, { math: true }), base);
 });
 
 test('preview formatting joins native text and the shared formatting command in one patch', () => {
@@ -295,15 +295,36 @@ test('preview formatting joins native text and the shared formatting command in 
   }, 'format.bold', false), null);
 });
 
+test('preview formatting can add reversible underline and highlight markup', () => {
+  const source = '可选择的文字';
+  const paragraph = [...collectPreviewEdits(source, false).text.keys()][0];
+  for (const [command, marker] of [
+    ['format.underline', '<u>'],
+    ['format.highlight', '=='],
+  ] as const) {
+    const patch = buildPreviewFormatPatch(source, paragraph, source, source, {
+      start: 0, end: source.length, direction: 'forward',
+    }, command, false);
+    assert.ok(patch);
+    assert.equal(apply(source, patch), marker === '<u>' ? `<u>${source}</u>` : `==${source}==`);
+  }
+});
+
+test('editing highlighted preview text retains == Markdown delimiters', () => {
+  const source = 'before ==可编辑== after';
+  const [blockStart, text] = [...collectPreviewEdits(source).text.entries()][0];
+  assert.equal(text, 'before 可编辑 after');
+  const patch = buildPreviewTextPatch(source, blockStart, text, 'before 已编辑 after', true);
+  assert.ok(patch);
+  assert.equal(apply(source, patch), 'before ==已编辑== after');
+});
+
 test('task and source actions refer to parsed markers with exact preview offsets', () => {
   const source = '\uFEFF> 1. [X] 父任务\r\n>    - [ ] 子任务\r\n\r\n普通 $x$ 内容。\r\n\r\n~~~mermaid\r\nflowchart TD\r\n~~~\r\n';
   const edits = collectPreviewEdits(source, true);
   const [first, nested] = edits.tasks.values();
   assert.equal(apply(source, first), source.replace('[X]', '[ ]'));
   assert.equal(apply(source, nested), source.replace('[ ]', '[x]'));
-  const [mermaid] = edits.code.values();
-  assert.equal(mermaid.label, '编辑 Mermaid 源码');
-  assert.equal(source.slice(mermaid.span.from, mermaid.span.to), '~~~mermaid\r\nflowchart TD\r\n~~~');
   const [equation] = edits.equations.values();
   assert.equal(source.slice(equation.span.from, equation.span.to), '$x$');
 });

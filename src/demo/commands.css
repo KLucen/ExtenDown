@@ -26,15 +26,25 @@
 .command-search-replace { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; flex-basis: 100%; }
 .command-search-status { flex: 1; color: var(--text-muted); }
 .command-search-close { margin-inline-start: auto; }
-.source-command-toolbar, .source-command-menu {
+.formatting-toolbar {
+  display: flex; align-items: center; gap: 3px; min-width: 0; overflow-x: auto; padding: 4px 9px;
+  border-bottom: 1px solid var(--line); background: var(--surface-soft); overscroll-behavior-inline: contain;
+}
+.formatting-toolbar button {
+  display: grid; place-items: center; flex: 0 0 30px; width: 30px; height: 30px; padding: 0;
+  border-radius: 4px; background: transparent; color: var(--text-muted); font: 600 14px/1 "Segoe UI", sans-serif;
+}
+.formatting-toolbar button:hover:not(:disabled) {
+  background: var(--surface-muted); color: var(--accent);
+}
+.source-command-menu {
   position: fixed; z-index: 5; padding: 4px; border: 1px solid var(--line); border-radius: 6px;
   background: var(--surface); box-shadow: 0 7px 24px #1220192b;
 }
-.source-command-toolbar { display: flex; align-items: center; gap: 3px; }
-.source-command-toolbar button, .source-command-menu button {
+.source-command-menu button {
   border-radius: 4px; padding: 4px 7px; background: transparent; white-space: nowrap;
 }
-.source-command-toolbar button:hover:not(:disabled), .source-command-menu button:hover:not(:disabled),
+.source-command-menu button:hover:not(:disabled),
 .source-command-menu [role="menuitem"]:focus { background: var(--surface-muted); color: var(--accent); }
 .source-command-menu { width: min(220px, calc(100vw - 12px)); max-height: min(490px, calc(100vh - 12px)); overflow: auto; }
 .source-command-menu [role="menuitem"] { display: flex; justify-content: space-between; gap: 10px; width: 100%; text-align: start; }

@@ -142,6 +142,7 @@ function buildBlock(node: Heading | Paragraph | TableCell, source: string): Sele
       inline.children.forEach(visit);
       return;
     }
+    if (inline.type === 'html' && ['<u>', '</u>', '<mark>', '</mark>'].includes(inline.value)) return;
     reason = `当前选区所在块包含暂不支持的 ${inline.type} 内容。`;
   };
   node.children.forEach(visit);

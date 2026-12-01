@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { exporterFor, exportHtml, renderOfflineHtml } from '../../src/core/export/index.ts';
 import { planPdfPages, rasterDimensions } from '../../src/core/export/raster-export.ts';
-import { mathMarkdownExtension } from '../../src/core/plugins/builtin.ts';
 
 const snapshot = (source, revision = 7) => ({
   source,
@@ -68,7 +67,7 @@ test('HTML export preserves approved images, math, and highlighted code from the
     return reference === 'local.png' ? 'data:image/png;base64,iVBORw0KGgo=' : 'data:image/svg+xml;base64,PHN2Zz4=';
   };
   const source = 'An equation $x^2$.\n\n![local](local.png) ![again](local.png) ![skip](bad.svg) ![remote](https://example.invalid/o.png)\n\n```js\nconst x = 1;\n```';
-  const artifact = await exportHtml({ ...snapshot(source), resolveImage, extensions: [mathMarkdownExtension] });
+  const artifact = await exportHtml({ ...snapshot(source), resolveImage });
   const html = new TextDecoder().decode(artifact.bytes);
   assert.match(html, /<math[^>]*><semantics>/);
   assert.match(html, /class="hljs-keyword">const/);

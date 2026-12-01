@@ -4,8 +4,8 @@ import type { Components, ExtraProps } from 'react-markdown';
 import type { Element, Root } from 'hast';
 import { buildPreviewProjection, resolvePreviewFragment } from '../core/preview-projection.ts';
 import { parseMarkdownSnapshot } from '../core/markdown-snapshot.ts';
-import { hasMermaidExtension, MAX_MERMAID_DIAGRAMS, mermaidSource } from '../core/plugins/mermaid.ts';
-import { hasMathExtension, READING_EXTENSION_CSS, type ReadingOptions } from '../core/plugins/reading-extensions.ts';
+import { MAX_MERMAID_DIAGRAMS, mermaidSource } from '../core/plugins/mermaid.ts';
+import { READING_EXTENSION_CSS, type ReadingOptions } from '../core/plugins/reading-extensions.ts';
 import {
   buildPreviewFormatPatch, buildPreviewParagraphSplitPatch, buildPreviewTextPatch, collectPreviewEdits, PREVIEW_FORMAT_COMMANDS, type EditablePreviewTable,
   type PreviewFormatCommand,
@@ -14,20 +14,17 @@ import {
 import { buildPreviewCellPatch, collectPreviewTableCells, type EditablePreviewCell } from '../core/preview-table-cell.ts';
 import { buildPreviewLeafPatch, type EditablePreviewLeaf } from '../core/preview-inline-leaf.ts';
 import type { PreviewInlineText } from '../core/preview-inline-text.ts';
-import { EDITOR_COMMANDS, commandShortcut, shortcutForKey, type EditorSelection, type ShortcutOverrides } from '../core/editor-commands.ts';
+import {
+  EDITOR_COMMANDS, commandShortcut, shortcutForKey, type EditorSelection, type ShortcutOverrides,
+} from '../core/editor-commands.ts';
 import { ReaderEditableBlock, readerCaretOffset } from './reader-editable-block';
 import { ReaderMarkdown } from './reader-markdown';
 import { PreviewTableEditor } from './preview-table-editor';
 import { PreviewCodeBlock } from './preview-code-block';
 import { addPreviewAnchors, buildPreviewLayout, type EmptyPreviewDraft } from './preview-layout';
-import { SourceSelectionToolbar } from './source-command-menu';
 import './preview-edit.css';
 
-const extensionLabels = {
-  'display-math': '数学公式',
-  'wiki-link': 'Wiki 链接',
-  directive: '指令语法',
-} as const;
+const extensionLabels = { 'wiki-link': 'Wiki 链接', directive: '指令语法' } as const;
 
 type HeadingTag = 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
 type HeadingProps = ComponentProps<'h1'> & ExtraProps;
@@ -59,6 +56,8 @@ export interface PreviewEditing extends PreviewVersion {
   readonly onEdit: (request: PreviewRangeEdit) => PreviewSnapshot | null;
   readonly onOpenSource: (range: PreviewSourceRange) => boolean;
   readonly shortcuts?: ShortcutOverrides;
+  readonly formatRequest?: { readonly sequence: number; readonly command: PreviewFormatCommand };
+  readonly onFormatSelectionChange: (blockStart: number, selected: boolean) => void;
   readonly onActivityChange: (kind: PreviewActivity, active: boolean) => void;
 }
 
@@ -108,6 +107,8 @@ interface PreviewEditControls {
   readonly revision: number;
   readonly ready: boolean;
   readonly activeText: ActiveText | null;
+  readonly formatRequest?: { readonly sequence: number; readonly command: PreviewFormatCommand };
+  readonly onFormatSelectionChange: (blockStart: number, selected: boolean) => void;
   readonly canFormat: () => boolean;
   readonly focusBlock: (offset: number) => void;
   readonly math: boolean;
@@ -183,18 +184,15 @@ function PreviewText({ as, offset, text, splittable = false, children, ...props 
 }) {
   const controls = useContext(PreviewEditContext);
   const active = Boolean(controls?.activeText && controls.activeText.offset === offset);
-  const [toolbar, setToolbar] = useState<{ x: number; y: number } | null>(null);
-  const [showMore, setShowMore] = useState(false);
   useEffect(() => {
-    if (!active) {
-      setToolbar(null);
-      setShowMore(false);
+    if (!active || offset === undefined) {
+      if (offset !== undefined) controls?.onFormatSelectionChange(offset, false);
       return;
     }
     const update = () => {
       const selected = activePreviewSelection(offset);
       const rect = selected && !selected.range.collapsed ? selected.range.getBoundingClientRect() : null;
-      setToolbar(rect && rect.width ? { x: rect.left, y: rect.top } : null);
+      controls?.onFormatSelectionChange(offset, Boolean(rect?.width));
     };
     update();
     document.addEventListener('selectionchange', update);
@@ -204,17 +202,14 @@ function PreviewText({ as, offset, text, splittable = false, children, ...props 
       document.removeEventListener('selectionchange', update);
       window.removeEventListener('scroll', update, true);
       window.removeEventListener('resize', update);
+      if (offset !== undefined) controls?.onFormatSelectionChange(offset, false);
     };
-  }, [active, offset]);
+  }, [active, controls?.onFormatSelectionChange, offset]);
   const available = controls && offset !== undefined && text !== undefined;
-  if (!available) {
-    const Tag = as;
-    return <Tag {...props}>{children}</Tag>;
-  }
   const runFormat = (command: PreviewFormatCommand) => {
-    const current = controls.activeText;
-    const selected = activePreviewSelection(offset);
-    if (!current || !selected || !controls.canFormat()) return;
+    const current = controls?.activeText;
+    const selected = offset === undefined ? null : activePreviewSelection(offset);
+    if (!controls || offset === undefined || !current || !selected || !controls.canFormat()) return;
     const patch = buildPreviewFormatPatch(current.accepted.source, offset, current.accepted.text,
       selected.text, selected.selection, command, controls.math);
     if (patch && controls.apply({ ...patch, revealSource: command === 'format.link' }, {
@@ -227,6 +222,17 @@ function PreviewText({ as, offset, text, splittable = false, children, ...props 
       controls.report(offset, '当前选区无法应用此格式，请在源码中继续。');
     }
   };
+  const request = controls?.formatRequest;
+  const handledRequest = useRef(0);
+  useEffect(() => {
+    if (!active || offset === undefined || !request || request.sequence <= handledRequest.current) return;
+    handledRequest.current = request.sequence;
+    runFormat(request.command);
+  }, [active, offset, request?.sequence]);
+  if (!available) {
+    const Tag = as;
+    return <Tag {...props}>{children}</Tag>;
+  }
   return <><ReaderEditableBlock as={as} blockStart={offset} documentKey={controls.documentKey}
     enabled={active} initialCaret={active ? controls.activeText?.initialCaret : undefined}
     sourceText={text} allowMultiline={/[\r\n]/u.test(text)} id={props.id} className={props.className} tabIndex={0}
@@ -250,16 +256,6 @@ function PreviewText({ as, offset, text, splittable = false, children, ...props 
     }}>
     {children}
   </ReaderEditableBlock>
-    {active && toolbar && <SourceSelectionToolbar label="正文选区操作" position={toolbar} onCommand={id => {
-      const command = PREVIEW_FORMAT_COMMANDS.find(value => value === id);
-      if (command) runFormat(command);
-    }} onMore={() => setShowMore(value => !value)} />}
-    {active && toolbar && showMore && <div className="source-command-toolbar" role="toolbar" aria-label="更多正文格式"
-      style={{ left: Math.min(toolbar.x, window.innerWidth - 175), top: toolbar.y + 26 }}
-      onPointerDown={event => event.preventDefault()}>
-      <button type="button" onClick={() => runFormat('format.strike')}>删除线</button>
-      <button type="button" onClick={() => runFormat('format.inline-code')}>行内代码</button>
-    </div>}
   </>;
 }
 
@@ -399,7 +395,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
   const activeSource = activeEdit?.source ?? source;
   const activeExtensions = activeEdit ? activeEdit.reading.extensions : extensions;
   const activeHighlight = activeEdit ? activeEdit.reading.highlightCode : highlightCode;
-  const math = hasMathExtension({ extensions: activeExtensions });
+  const math = true;
   const projection = useMemo(() => buildPreviewProjection(activeSource, { extensions: activeExtensions, highlightCode: activeHighlight }),
     [activeSource, activeExtensions, activeHighlight]);
   const editable = Boolean(editing?.writable);
@@ -430,8 +426,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     restoreFocus.current = undefined;
     article.current?.querySelector<HTMLElement>(`[data-source-block-start="${offset}"]`)?.focus({ preventScroll: true });
   });
-  const diagrams = useMemo(() => hasMermaidExtension({ extensions: activeExtensions }) ? previewDiagrams(projection.renderTree) : undefined,
-    [activeExtensions, projection]);
+  const diagrams = useMemo(() => previewDiagrams(projection.renderTree), [projection]);
   const setActivity = useCallback((kind: PreviewActivity, active: boolean) => {
     if (activity.current.has(kind) === active) return;
     if (active) activity.current.add(kind);
@@ -527,6 +522,8 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
   useLayoutEffect(startPressedText);
   const controls: PreviewEditControls | null = editing?.writable ? {
     documentKey: editing.documentKey, revision: editing.revision, ready, activeText, math, shortcuts: editing.shortcuts,
+    formatRequest: editing.formatRequest,
+    onFormatSelectionChange: editing.onFormatSelectionChange,
     canFormat: () => !activity.current.has('composing') && !activity.current.has('committing'),
     focusBlock: offset => { restoreFocus.current = offset; },
     startText,
@@ -686,7 +683,6 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
       pre: ({ node, children, ...props }) => {
         const diagram = node ? diagrams?.get(node) : undefined;
         const offset = node?.position?.start.offset;
-        const code = offset === undefined ? undefined : edits?.code.get(offset);
         const block = offset === undefined ? undefined : markdownCode.get(offset);
         const equation = offset === undefined ? undefined : edits?.equations.get(offset);
         const codeProps = { ...props, tabIndex: 0, 'aria-label': '代码块，可水平滚动' };
@@ -694,8 +690,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
           return <PreviewEquation equation={equation}><pre {...codeProps}>{children}</pre></PreviewEquation>;
         }
         return <PreviewCodeBlock {...codeProps} language={block.language} code={block.value} diagram={diagram}
-          diagramLimited={Boolean(!diagram && diagrams?.size === MAX_MERMAID_DIAGRAMS && node && mermaidSource(node))}
-          actions={code && <PreviewBlockActions span={code.span} label={code.label} />}>
+          diagramLimited={Boolean(!diagram && diagrams?.size === MAX_MERMAID_DIAGRAMS && node && mermaidSource(node))}>
           {children}
         </PreviewCodeBlock>;
       },

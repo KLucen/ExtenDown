@@ -1,5 +1,8 @@
 import { useEffect, useLayoutEffect, useRef } from 'react';
-import { EDITOR_COMMANDS, shortcutLabel, type EditorCommandId, type EditorSelection, type ShortcutOverrides } from '../core/editor-commands.ts';
+import {
+  EDITOR_COMMANDS, EDITOR_FORMATTING_ACTIONS, shortcutLabel, type EditorCommandId, type EditorFormattingActionId,
+  type EditorSelection, type ShortcutOverrides,
+} from '../core/editor-commands.ts';
 
 interface Point { readonly x: number; readonly y: number }
 export interface SourceMenuPosition extends Point {
@@ -79,29 +82,18 @@ export function SourceCommandMenu({ position, selection, readOnly, shortcuts, on
   </div>;
 }
 
-export function SourceSelectionToolbar({ position, onCommand, onMore, label = '源码选区操作' }: {
-  readonly position: Point;
-  readonly onCommand: (id: EditorCommandId) => void;
-  readonly onMore: (position: Point) => void;
-  readonly label?: string;
+export function FormattingToolbar({ formattingToolbar, disabled, preserveSelection, onCommand }: {
+  readonly onCommand: (id: EditorFormattingActionId) => void;
+  readonly formattingToolbar: readonly EditorFormattingActionId[];
+  readonly disabled: boolean;
+  readonly preserveSelection: boolean;
 }) {
-  const toolbar = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const element = toolbar.current;
-    if (!element) return;
-    const { width, height } = element.getBoundingClientRect();
-    element.style.left = `${Math.max(6, Math.min(position.x, window.innerWidth - width - 6))}px`;
-    element.style.top = `${position.y - height >= 42 ? position.y - height : Math.min(position.y + 26, window.innerHeight - height - 6)}px`;
-  }, [position]);
-
-  return <div ref={toolbar} className="source-command-toolbar" role="toolbar" aria-label={label}
-    onPointerDown={event => event.preventDefault()}>
-    <button type="button" onClick={() => onCommand('format.bold')}>粗体</button>
-    <button type="button" onClick={() => onCommand('format.italic')}>斜体</button>
-    <button type="button" onClick={() => onCommand('format.link')}>链接</button>
-    <button type="button" aria-haspopup="menu" onClick={event => {
-      const { left, bottom } = event.currentTarget.getBoundingClientRect();
-      onMore({ x: left, y: bottom + 4 });
-    }}>更多</button>
+  return <div className="formatting-toolbar" role="toolbar" aria-label="正文格式工具栏"
+    onPointerDown={event => { if (preserveSelection) event.preventDefault(); }}>
+    {formattingToolbar.map(id => {
+      const action = EDITOR_FORMATTING_ACTIONS[id];
+      return <button type="button" key={id} aria-label={action.label} title={action.label}
+        disabled={disabled} onClick={() => onCommand(id)}>{action.glyph}</button>;
+    })}
   </div>;
 }

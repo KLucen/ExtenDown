@@ -73,6 +73,24 @@ test('command labels are optional and restricted to the plugin declared commands
   }
 });
 
+test('formatting toolbar plugins can contribute host actions without commands or document permissions', () => {
+  const formattingToolbar = ['format.bold', 'format.italic', 'format.highlight'];
+  const plugin = validateScriptPlugin({
+    manifest: { ...manifest, hostApi: '^1.1.0', contributes: [], permissions: [], formattingToolbar }, source,
+  });
+  assert.deepEqual(plugin.manifest.contributes, []);
+  assert.deepEqual(plugin.manifest.formattingToolbar, formattingToolbar);
+  for (const actions of [
+    ['format.unknown'],
+    ['format.bold', 'format.bold'],
+    [],
+  ]) {
+    assert.throws(() => validateScriptPlugin({
+      manifest: { ...manifest, contributes: [], permissions: [], formattingToolbar: actions }, source,
+    }), PluginValidationError);
+  }
+});
+
 test('script package extraction enforces the root entry set and UTF-8 byte limits', () => {
   for (const entries of [
     { 'theme.json': new Uint8Array([0]) },

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { strToU8, zipSync } from 'fflate';
-import { builtinExporterModules, builtinMathModule, mathMarkdownExtension } from '../../src/core/plugins/builtin.ts';
+import { builtinExporterModules, builtinExtraLanguagesModule, extraLanguagesExtension } from '../../src/core/plugins/builtin.ts';
 import { builtinFocusModule } from '../../src/core/plugins/focus-view.ts';
 import { builtinSampleThemeModule, sampleTheme } from '../../src/core/plugins/official-theme.ts';
 import { PluginRegistry } from '../../src/core/plugins/registry.ts';
@@ -32,32 +32,32 @@ test('theme validation accepts safe tokens and rejects executable CSS', () => {
 
 test('registry activates builtins, orders contributions, and disposes on deactivate', () => {
   const registry = new PluginRegistry();
-  assert.equal(registry.activate(builtinMathModule), true);
-  assert.equal(registry.list('markdown')[0], mathMarkdownExtension);
-  assert.equal(mathMarkdownExtension.detect('before\n$$\nx^2\n$$\nafter'), true);
-  assert.equal(mathMarkdownExtension.detect('ordinary text'), false);
-  assert.equal(registry.activate(builtinMathModule), false);
-  assert.equal(registry.deactivate(builtinMathModule.manifest.id), true);
+  assert.equal(registry.activate(builtinExtraLanguagesModule), true);
+  assert.equal(registry.list('markdown')[0], extraLanguagesExtension);
+  assert.equal(extraLanguagesExtension.detect('```go\npackage main\n```'), true);
+  assert.equal(extraLanguagesExtension.detect('ordinary text'), false);
+  assert.equal(registry.activate(builtinExtraLanguagesModule), false);
+  assert.equal(registry.deactivate(builtinExtraLanguagesModule.manifest.id), true);
   assert.equal(registry.list('markdown').length, 0);
   assert.equal(registry.manifestsSnapshot().length, 0);
   assert.equal(registry.diagnosticsSnapshot()[0]?.code, 'contribution-conflict');
 });
 
 test('core contribution IDs are reserved for core registration only', () => {
-  const registry = new PluginRegistry({ markdown: [mathMarkdownExtension.id] });
-  assert.doesNotThrow(() => registry.register('markdown', mathMarkdownExtension));
-  assert.throws(() => registry.register('markdown', mathMarkdownExtension, 'org.example.other'));
+  const registry = new PluginRegistry({ markdown: [extraLanguagesExtension.id] });
+  assert.doesNotThrow(() => registry.register('markdown', extraLanguagesExtension));
+  assert.throws(() => registry.register('markdown', extraLanguagesExtension, 'org.example.other'));
 });
 
 test('invalid manifests become diagnostics instead of escaping activation', () => {
   const registry = new PluginRegistry();
-  assert.equal(registry.activate({ ...builtinMathModule, manifest: { ...builtinMathModule.manifest, entry: '../bad' } }), false);
+  assert.equal(registry.activate({ ...builtinExtraLanguagesModule, manifest: { ...builtinExtraLanguagesModule.manifest, entry: '../bad' } }), false);
   assert.equal(registry.diagnosticsSnapshot()[0]?.code, 'manifest-invalid');
 });
 
 test('registry refuses missing dependencies without activating a module', () => {
   const registry = new PluginRegistry();
-  const module = { ...builtinMathModule, manifest: { ...builtinMathModule.manifest, id: 'org.example.dependent', dependencies: { 'org.example.missing': '^1.0.0' } } };
+  const module = { ...builtinExtraLanguagesModule, manifest: { ...builtinExtraLanguagesModule.manifest, id: 'org.example.dependent', dependencies: { 'org.example.missing': '^1.0.0' } } };
   assert.equal(registry.activate(module), false);
   assert.equal(registry.list('markdown').length, 0);
   assert.equal(registry.diagnosticsSnapshot()[0]?.code, 'dependency-missing');
@@ -104,7 +104,7 @@ test('rejects incompatible or privileged themes, traversal entries, and oversize
 
 test('a manifest with an incompatible API cannot register a contribution', () => {
   const registry = new PluginRegistry();
-  assert.equal(registry.activate({ ...builtinMathModule, manifest: { ...builtinMathModule.manifest, hostApi: '^2.0.0' } }), false);
+  assert.equal(registry.activate({ ...builtinExtraLanguagesModule, manifest: { ...builtinExtraLanguagesModule.manifest, hostApi: '^2.0.0' } }), false);
   assert.equal(registry.list('markdown').length, 0);
   assert.equal(registry.diagnosticsSnapshot()[0]?.code, 'host-api-incompatible');
 });

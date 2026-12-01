@@ -3,19 +3,18 @@ import { extensionsFromSnapshot } from './markdown-reading.ts';
 import { parseMarkdownSnapshot } from './markdown-snapshot.ts';
 import { readingRenderFromSnapshot } from './reading-render.ts';
 import { sectionFragmentIds, sectionsFromSnapshot } from './sections.ts';
-import { applyReadingExtensions, hasMathExtension, type ReadingOptions } from './plugins/reading-extensions.ts';
+import { applyReadingExtensions, hasRawHtmlExtension, type ReadingOptions } from './plugins/reading-extensions.ts';
 
 /** A read-only view of a single exact source version. */
 export function buildPreviewProjection(source: string, options: ReadingOptions = {}) {
-  const math = hasMathExtension(options);
-  const snapshot = parseMarkdownSnapshot(source, { math });
+  const snapshot = parseMarkdownSnapshot(source);
   const outline = sectionsFromSnapshot(snapshot);
   const headingFragments = sectionFragmentIds(outline);
   const headingIds = new Map(outline.sections.map((section, index) => [
     section.headingRange.start - snapshot.bomOffset,
     headingFragments[index],
   ]));
-  const renderTree = applyReadingExtensions(readingRenderFromSnapshot(snapshot), snapshot, options);
+  const renderTree = applyReadingExtensions(readingRenderFromSnapshot(snapshot, hasRawHtmlExtension(options)), snapshot, options);
   const fragments = new Set(headingFragments);
   function collectFootnotes(parent: Root | Element) {
     for (const node of parent.children) {

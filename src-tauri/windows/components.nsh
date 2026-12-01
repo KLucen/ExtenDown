@@ -4,11 +4,10 @@
 !define EXTENDOWN_COMPONENT_FILES "${__FILEDIR__}\\..\\target\\optional-components"
 !include "${EXTENDOWN_COMPONENT_FILES}\\component-catalog.nsh"
 
-Var componentsSelectionCreated
 Var UpgradeMode
-!macro ExtendownDeclare group
-  Var pick_${group}
-  Var check_${group}
+!macro ExtendownDeclare group variableGroup
+  Var pick_${variableGroup}
+  Var check_${variableGroup}
 !macroend
 !insertmacro EXTENDOWN_COMPONENT_DECLARE
 
@@ -34,22 +33,22 @@ FunctionEnd
   Pop $0
 !macroend
 
-!macro ExtendownCheckbox group label left offset
+!macro ExtendownCheckbox group variableGroup label left offset
   ${NSD_CreateCheckbox} ${left} ${offset} 48% 12u "${label}"
-  Pop $check_${group}
-  ${If} $pick_${group} = 1
-    ${NSD_Check} $check_${group}
+  Pop $check_${variableGroup}
+  ${If} $pick_${variableGroup} = 1
+    ${NSD_Check} $check_${variableGroup}
   ${EndIf}
 !macroend
 
-!macro ExtendownLoadInitialChoice group
+!macro ExtendownLoadInitialChoice group variableGroup
   ClearErrors
-  ReadINIStr $pick_${group} "$PLUGINSDIR\\selection.ini" "components" "${group}"
+  ReadINIStr $pick_${variableGroup} "$PLUGINSDIR\\selection.ini" "components" "${group}"
   ${If} ${Errors}
     ClearErrors
-    ReadINIStr $pick_${group} "$INSTDIR\\extendown-components\\selection.ini" "components" "${group}"
+    ReadINIStr $pick_${variableGroup} "$INSTDIR\\extendown-components\\selection.ini" "components" "${group}"
     ${If} ${Errors}
-      StrCpy $pick_${group} 0
+      StrCpy $pick_${variableGroup} 0
     ${EndIf}
   ${EndIf}
 !macroend
@@ -58,7 +57,7 @@ Function ExtendownComponentsPage
   Call ExtendownSkipComponentPage
   InitPluginsDir
   !insertmacro EXTENDOWN_COMPONENT_LOAD
-  !insertmacro MUI_HEADER_TEXT "可选组件" "选择要从 GitHub 下载并安装的组件。"
+  !insertmacro MUI_HEADER_TEXT "可选组件" "选择随应用安装的组件。"
   nsDialogs::Create 1018
   Pop $0
   ${If} $0 == "error"
@@ -70,25 +69,20 @@ Function ExtendownComponentsPage
   nsDialogs::Show
 FunctionEnd
 
-!macro ExtendownReadChoice group
-  ${NSD_GetState} $check_${group} $pick_${group}
-  ${If} $pick_${group} = ${BST_CHECKED}
-    StrCpy $pick_${group} 1
-    StrCpy $componentsSelectionCreated 1
+!macro ExtendownReadChoice group variableGroup
+  ${NSD_GetState} $check_${variableGroup} $pick_${variableGroup}
+  ${If} $pick_${variableGroup} = ${BST_CHECKED}
+    StrCpy $pick_${variableGroup} 1
   ${Else}
-    StrCpy $pick_${group} 0
+    StrCpy $pick_${variableGroup} 0
   ${EndIf}
-  WriteINIStr "$PLUGINSDIR\\selection.ini" "components" "${group}" "$pick_${group}"
+  WriteINIStr "$PLUGINSDIR\\selection.ini" "components" "${group}" "$pick_${variableGroup}"
 !macroend
 
 Function ExtendownComponentsLeave
-  StrCpy $componentsSelectionCreated 0
   InitPluginsDir
   Delete "$PLUGINSDIR\\selection.ini"
   !insertmacro EXTENDOWN_COMPONENT_READ
-  ${If} $componentsSelectionCreated = 1
-    WriteINIStr "$PLUGINSDIR\\selection.ini" "installer" "download-selected" "1"
-  ${EndIf}
 FunctionEnd
 
 Function ExtendownBackupComponentChoices
@@ -109,6 +103,16 @@ FunctionEnd
   ${AndIf} ${FileExists} "$PLUGINSDIR\\selection.ini"
     CreateDirectory "$INSTDIR\\extendown-components"
     CopyFiles /SILENT "$PLUGINSDIR\\selection.ini" "$INSTDIR\\extendown-components"
+  ${EndIf}
+!macroend
+
+!macro ExtendownInstallSelectedComponents
+  ${If} ${FileExists} "$INSTDIR\\extendown-components\\selection.ini"
+    InitPluginsDir
+    !insertmacro EXTENDOWN_COMPONENT_LOAD
+    SetOutPath "$INSTDIR\\extendown-components\\assets"
+    !insertmacro EXTENDOWN_COMPONENT_INSTALL_SELECTED
+    SetOutPath "$INSTDIR"
   ${EndIf}
 !macroend
 

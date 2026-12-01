@@ -2,11 +2,11 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  PluginRegistry, builtinExporterModules, builtinExtraLanguagesModule, builtinMathModule, builtinMermaidModule,
+  PluginRegistry, builtinExporterModules, builtinExtraLanguagesModule,
   createThemeModule, themeStyle, validateThemePlugin, type ThemePlugin,
 } from '../core/plugins';
 import type { PluginModule, ThemeContribution } from '../core/plugins';
-import { loadAdditionalLanguages, loadMathRenderer } from '../core/plugins/reading-extensions';
+import { loadAdditionalLanguages } from '../core/plugins/reading-extensions';
 import type { ExportFormat } from '../core/export';
 import { errorMessage, type RecoveryDraft } from './document-session';
 import { MAX_PLUGIN_PACKAGE_BYTES, readPluginPackage } from '../core/plugins/plugin-package.ts';
@@ -37,7 +37,6 @@ interface OfficialComponentSnapshot {
   readonly pending: string[];
   readonly operations: ComponentRecord<OfficialOperation>;
   readonly errors: ComponentRecord<string>;
-  readonly startup_error: string | null;
 }
 
 type ComponentRecord<T> = Readonly<Partial<Record<Component, T>>>;
@@ -58,8 +57,8 @@ interface RepositoryPlugin {
 }
 
 const LOADERS = {
-  math: () => loadMathRenderer().then(() => builtinMathModule),
   languages: () => loadAdditionalLanguages().then(() => builtinExtraLanguagesModule),
+  'raw-html': () => import('../core/plugins/raw-html.ts').then(module => module.builtinRawHtmlModule),
   focus: () => import('../core/plugins/focus-view.ts').then(module => module.builtinFocusModule),
   theme: () => import('../core/plugins/official-theme.ts').then(module => module.builtinSampleThemeModule),
 };
@@ -74,9 +73,8 @@ const DARK_THEME: ThemeContribution = {
 type ThemePackage = ThemePlugin;
 
 interface Preferences {
-  math: boolean;
-  mermaid: boolean;
   languages: boolean;
+  rawHtml: boolean;
   presentation: boolean;
   formats: ExportFormat[];
   theme: string;
@@ -85,7 +83,7 @@ interface Preferences {
 }
 
 const DEFAULTS: Preferences = {
-  math: true, mermaid: true, languages: true, presentation: true,
+  languages: true, rawHtml: false, presentation: true,
   formats: [...FORMATS], theme: 'core.light', packages: [], disabledThemes: [],
 };
 
@@ -100,9 +98,8 @@ function readPreferences(): Preferences {
       }
     }
     return {
-      math: stored.math !== false,
-      mermaid: stored.mermaid !== false,
       languages: stored.languages !== false,
+      rawHtml: stored.rawHtml === true,
       presentation: stored.presentation !== false,
       formats: Array.isArray(stored.formats) ? FORMATS.filter(format => stored.formats?.includes(format)) : [...FORMATS],
       theme: typeof stored.theme === 'string' ? stored.theme : DEFAULTS.theme,
@@ -127,8 +124,13 @@ export function useExtensions() {
   );
   const [loaded, setLoaded] = useState<Partial<Record<LazyComponent, PluginModule>>>({});
   const [extensionError, setExtensionError] = useState('');
-  const components = useMemo(() => componentSnapshot === null ? FULL_COMPONENTS : componentSnapshot
-    ? new Set(COMPONENTS.filter(id => componentSnapshot.installed.includes(id))) : NO_COMPONENTS, [componentSnapshot]);
+  const components = useMemo<Set<Component>>(() => {
+    if (componentSnapshot === null) return new Set(FULL_COMPONENTS);
+    if (!componentSnapshot) return new Set(NO_COMPONENTS);
+    const installed = componentSnapshot.installed.filter((id): id is Component =>
+      COMPONENTS.some(component => component === id));
+    return new Set(installed);
+  }, [componentSnapshot]);
   const pendingComponents = useMemo(() => new Set(componentSnapshot?.pending), [componentSnapshot]);
   const officialThemeEnabled = !preferences.disabledThemes.includes(OFFICIAL_THEME_ID);
   function acceptComponentSnapshot(snapshot: OfficialComponentSnapshot | null) {
@@ -162,8 +164,8 @@ export function useExtensions() {
   useEffect(() => {
     let active = true;
     const desired: Readonly<Record<LazyComponent, boolean>> = {
-      math: preferences.math,
       languages: preferences.languages,
+      'raw-html': preferences.rawHtml,
       focus: preferences.presentation,
       theme: officialThemeEnabled,
     };
@@ -176,7 +178,7 @@ export function useExtensions() {
       });
     }
     return () => { active = false; };
-  }, [components, preferences.math, preferences.languages, preferences.presentation, officialThemeEnabled, loaded]);
+  }, [components, preferences.languages, preferences.rawHtml, preferences.presentation, officialThemeEnabled, loaded]);
   useEffect(() => {
     function refresh(event: StorageEvent) {
       if (event.key === STORE_KEY) setPreferences(readPreferences());
@@ -193,9 +195,8 @@ export function useExtensions() {
 
   const registry = useMemo(() => {
     const registry = new PluginRegistry();
-    if (components.has('math') && preferences.math && loaded.math) registry.activate(loaded.math);
-    if (components.has('mermaid') && preferences.mermaid) registry.activate(builtinMermaidModule);
     if (components.has('languages') && preferences.languages && loaded.languages) registry.activate(loaded.languages);
+    if (components.has('raw-html') && preferences.rawHtml && loaded['raw-html']) registry.activate(loaded['raw-html']);
     if (components.has('focus') && preferences.presentation && loaded.focus) registry.activate(loaded.focus);
     for (const format of preferences.formats) {
       if (components.has(componentForFormat(format))) registry.activate(builtinExporterModules[format]);
@@ -254,7 +255,8 @@ type Extensions = ReturnType<typeof useExtensions>;
 function officialEnabled(prefs: Preferences, id: Component): boolean {
   if (id === 'focus') return prefs.presentation;
   if (id === 'theme') return !prefs.disabledThemes.includes(OFFICIAL_THEME_ID);
-  if (id === 'math' || id === 'mermaid' || id === 'languages') return prefs[id];
+    if (id === 'languages') return prefs.languages;
+    if (id === 'raw-html') return prefs.rawHtml;
   return id === 'images' ? prefs.formats.includes('png') || prefs.formats.includes('jpg') : prefs.formats.includes(id);
 }
 
@@ -263,7 +265,8 @@ function toggleOfficial(prefs: Preferences, id: Component, enabled: boolean, for
   if (id === 'theme') return { ...prefs, disabledThemes: enabled
     ? prefs.disabledThemes.filter(item => item !== OFFICIAL_THEME_ID)
     : [...new Set([...prefs.disabledThemes, OFFICIAL_THEME_ID])] };
-  if (id === 'math' || id === 'mermaid' || id === 'languages') return { ...prefs, [id]: enabled };
+  if (id === 'languages') return { ...prefs, languages: enabled };
+  if (id === 'raw-html') return { ...prefs, rawHtml: enabled };
   return { ...prefs, formats: FORMATS.filter(item => (format ? item === format : componentForFormat(item) === id)
     ? enabled : prefs.formats.includes(item)) };
 }
@@ -337,9 +340,7 @@ function Components({ plugins, filter, onChange }: {
         </div>)}
       </fieldset>;
     })}
-    {(plugins.componentSnapshot?.startup_error || plugins.extensionError) && <p className="error" role="alert">
-      {plugins.componentSnapshot?.startup_error ?? plugins.extensionError}
-    </p>}
+    {plugins.extensionError && <p className="error" role="alert">{plugins.extensionError}</p>}
   </>;
 }
 
@@ -496,7 +497,9 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
     try {
       if (action === 'toggle') {
         await setScriptPluginEnabled(id, version, !record.enabled, record.generation);
-        setStatus(record.enabled ? `已停用 ${name}。` : `已启用 ${name}。可在下方点击命令名称运行。`);
+        setStatus(record.enabled ? `已停用 ${name}。` : record.current.manifest.contributes.length > 0
+          ? `已启用 ${name}。可在下方点击命令名称运行。`
+          : `已启用 ${name}。选中文字时会显示正文格式工具栏。`);
       } else if (action === 'rollback' && record.previous) {
         await rollbackScriptPlugin(id, version, record.previous.manifest.version, record.generation);
         setStatus(`已回滚 ${name}。请在列表中启用该版本。`);
@@ -686,8 +689,10 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
             {candidate ? ' · GitHub v' + candidate.version : ''}</small>
           {candidate && <small>{candidate.description}</small>}
           <small>{permissions.length ? permissions.join('、') : '无文档权限'}</small>
-          <small>点击命令可直接运行。文档变更会先列出建议供你审阅。</small>
-          <div className="plugin-command-actions" aria-label={name + ' 命令'}>
+          {record.current.manifest.contributes.length > 0
+            ? <small>点击命令可直接运行。文档变更会先列出建议供你审阅。</small>
+            : <small>启用后，选中文字时会显示正文格式工具栏。</small>}
+          {record.current.manifest.contributes.length > 0 && <div className="plugin-command-actions" aria-label={name + ' 命令'}>
             {record.current.manifest.contributes.map(commandId => {
               const label = record.current.manifest.commandLabels?.[commandId] ?? commandId;
               return <button key={commandId} type="button" className="setting-action"
@@ -695,7 +700,7 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
                 {label}
               </button>;
             })}
-          </div>
+          </div>}
           <div className="dialog-actions">
             {updateRepositoryPlugin(candidate, version)}
             <button type="button" className="setting-action" disabled={packageBusy} onClick={() => void changeScript(record, 'toggle')}>

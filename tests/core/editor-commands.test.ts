@@ -14,6 +14,8 @@ function patch(id: keyof typeof EDITOR_COMMANDS, source: string, start: number, 
 test('format commands wrap selections and link target is selected', () => {
   assert.equal(patch('format.bold', 'hello', 0, 5), '**hello**');
   assert.equal(patch('format.italic', 'hello', 0, 5), '*hello*');
+  assert.equal(patch('format.underline', 'hello', 0, 5), '<u>hello</u>');
+  assert.equal(patch('format.highlight', 'hello', 0, 5), '==hello==');
   assert.equal(patch('format.italic', '中文词', 1, 2), '中*文*词');
   assert.equal(patch('format.italic', '**中文**', 2, 4), '***中文***');
   assert.equal(patch('format.italic', '***中文***', 3, 5), '**中文**');

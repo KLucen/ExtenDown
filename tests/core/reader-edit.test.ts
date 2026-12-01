@@ -52,6 +52,22 @@ test('rejects inline syntax and line breaks until a reversible mapping exists', 
   assert.equal(multiline.ok, false);
 });
 
+test('selection mapping remains reversible through supported highlight and underline HTML', () => {
+  for (const marker of ['<mark>正文</mark>', '<u>正文</u>']) {
+    const map = buildSelectionMap(`前文 ${marker} 后文`, 0);
+    const block = map.blocks[0];
+    assert.ok(block?.supported);
+    assert.equal(block?.visibleText, '前文 正文 后文');
+    const selection = resolveReaderMappedSelection(`前文 ${marker} 后文`, 0, {
+      blockStart: block!.blockStart,
+      visibleStart: 3,
+      visibleEnd: 5,
+    });
+    assert.ok(selection.ok);
+    assert.equal(selection.sourceExact, '正文');
+  }
+});
+
 test('rejects a stale block identity even when its parser offset still exists', () => {
   const result = applyReaderPlainTextEdit('第一段\n\n第二段', 0, {
     blockStart: 0,

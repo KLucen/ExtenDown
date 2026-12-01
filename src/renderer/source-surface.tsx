@@ -7,9 +7,11 @@ import { HighlightStyle, syntaxHighlighting, syntaxTree } from '@codemirror/lang
 import { tags } from '@lezer/highlight';
 import { forwardRef, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent } from 'react';
-import { type EditorCommandId, type EditorSelection as SourceSelection, type ShortcutOverrides, type SourcePatch } from '../core/editor-commands.ts';
+import {
+  type EditorCommandId, type EditorSelection as SourceSelection, type ShortcutOverrides, type SourcePatch,
+} from '../core/editor-commands.ts';
 import { markdownToEditorText } from '../core/editor-text.ts';
-import { SourceCommandMenu, SourceSelectionToolbar, type SourceMenuPosition } from './source-command-menu.tsx';
+import { SourceCommandMenu, type SourceMenuPosition } from './source-command-menu.tsx';
 
 export type { SourceSelection };
 export interface SourceSurfaceHandle {
@@ -121,19 +123,7 @@ export const SourceSurface = forwardRef<SourceSurfaceHandle, Props>(function Sou
   const wrapping = useRef(new Compartment());
   const wrapped = useRef(Boolean(props.softWrap));
   const syncing = useRef(false);
-  const toolbarMeasureKey = useRef({});
   const [menu, setMenu] = useState<SourceMenuPosition | null>(null);
-  const [toolbar, setToolbar] = useState<{ x: number; y: number } | null>(null);
-
-  function measureToolbar(view: EditorView) {
-    view.requestMeasure({ key: toolbarMeasureKey.current, read: () => {
-      const range = view.state.selection.main;
-      if (range.empty || !view.hasFocus || view.state.readOnly || compositionActive.current || !latest.current.onCommand) return null;
-      const coords = view.coordsAtPos(range.head, range.head === range.to ? -1 : 1);
-      const visible = view.scrollDOM.getBoundingClientRect();
-      return coords && coords.top >= visible.top - 1 && coords.bottom <= visible.bottom + 1 ? { x: coords.left, y: coords.top } : null;
-    }, write: value => setToolbar(value) });
-  }
 
   function showMenu(x: number, y: number) {
     const view = editor.current;
@@ -180,7 +170,6 @@ export const SourceSurface = forwardRef<SourceSurfaceHandle, Props>(function Sou
   useLayoutEffect(() => {
     const current = latest.current;
     setMenu(null);
-    setToolbar(null);
     text.current = current.value;
     publishedText.current = current.value;
     wrapped.current = Boolean(current.softWrap);
@@ -191,7 +180,7 @@ export const SourceSurface = forwardRef<SourceSurfaceHandle, Props>(function Sou
     const setCompositionActive = (active: boolean) => {
       if (compositionActive.current === active) return;
       compositionActive.current = active;
-      if (active) { setMenu(null); setToolbar(null); }
+      if (active) setMenu(null);
       latest.current.onActivityChange?.('committing', active);
     };
     const publish = (view: EditorView) => {
@@ -225,7 +214,6 @@ export const SourceSurface = forwardRef<SourceSurfaceHandle, Props>(function Sou
       wrapping.current.of(current.softWrap ? EditorView.lineWrapping : []),
       EditorView.contentAttributes.of({ 'aria-label': 'Markdown 源码', 'data-source-input': 'true', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' }),
       EditorView.domEventObservers({
-        scroll: (_event, view) => measureToolbar(view),
         compositionstart: (_event, view) => {
           if (!composing && compositionActive.current) finishComposition(view);
           finishGeneration++;
@@ -256,7 +244,6 @@ export const SourceSurface = forwardRef<SourceSurfaceHandle, Props>(function Sou
         return compositionActive.current && (event.isComposing || event.keyCode === 229);
       } }),
       EditorView.updateListener.of(update => {
-        if (update.selectionSet || update.focusChanged || update.geometryChanged || update.docChanged) measureToolbar(update.view);
         if (syncing.current) return;
         if (update.docChanged) {
           text.current = update.state.doc.toString();
@@ -326,8 +313,6 @@ export const SourceSurface = forwardRef<SourceSurfaceHandle, Props>(function Sou
   return <>
     <div ref={host} className="source-editor-surface" data-source-editor="true" data-source-wrap={Boolean(props.softWrap)} title={props.documentName}
       onKeyDown={keyDown} onContextMenu={rightClick} />
-    {props.onCommand && !props.readOnly && !menu && toolbar && <SourceSelectionToolbar position={toolbar} onCommand={props.onCommand}
-      onMore={position => showMenu(position.x, position.y)} />}
     {props.onCommand && menu && editor.current && <SourceCommandMenu position={menu} selection={selection(editor.current)}
       readOnly={props.readOnly} shortcuts={props.shortcuts ?? {}} onCommand={props.onCommand} onClose={closeMenu}
       onBlock={(range, copy) => {

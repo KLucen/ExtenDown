@@ -1,57 +1,6 @@
 import type { ExportFormat } from '../export/contracts.ts';
 import type { MarkdownExtensionContribution, PluginModule } from './contracts.ts';
 
-/** The host recognizes the contribution and owns its KaTeX rendering pipeline. */
-export const mathMarkdownExtension: MarkdownExtensionContribution = {
-  id: 'org.extendown.markdown.math',
-  syntax: 'display-math',
-  label: '数学公式',
-  detect: source => /(^|\n)\s*\$\$[\s\S]*?^\s*\$\$\s*(?:$|\n)/mu.test(source),
-};
-
-export const builtinMathModule: PluginModule = {
-  manifest: {
-    schemaVersion: 1,
-    id: 'org.extendown.markdown.math',
-    name: '数学公式',
-    version: '1.0.0',
-    hostApi: '^1.0.0',
-    kind: 'markdown',
-    entry: 'builtin/math',
-    contributes: [mathMarkdownExtension.id],
-    permissions: [],
-    dependencies: {},
-  },
-  activate(registry) {
-    registry.register('markdown', mathMarkdownExtension);
-  },
-};
-
-export const mermaidMarkdownExtension: MarkdownExtensionContribution = {
-  id: 'org.extendown.markdown.mermaid',
-  syntax: 'mermaid',
-  label: 'Mermaid 图表',
-  detect: source => /^\s*(?:`{3,}|~{3,})mermaid(?:\s|$)/mu.test(source),
-};
-
-export const builtinMermaidModule: PluginModule = {
-  manifest: {
-    schemaVersion: 1,
-    id: mermaidMarkdownExtension.id,
-    name: mermaidMarkdownExtension.label,
-    version: '1.0.0',
-    hostApi: '^1.0.0',
-    kind: 'markdown',
-    entry: 'builtin/mermaid',
-    contributes: [mermaidMarkdownExtension.id],
-    permissions: [],
-    dependencies: {},
-  },
-  activate(registry) {
-    registry.register('markdown', mermaidMarkdownExtension);
-  },
-};
-
 export const extraLanguagesExtension: MarkdownExtensionContribution = {
   id: 'org.extendown.markdown.languages',
   syntax: 'code-languages',

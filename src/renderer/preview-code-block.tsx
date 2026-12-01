@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { ComponentProps, ReactNode } from 'react';
+import type { ComponentProps } from 'react';
 import { renderMermaidImage } from '../core/plugins/mermaid.ts';
 
 interface PreviewCodeBlockProps extends ComponentProps<'pre'> {
@@ -7,10 +7,9 @@ interface PreviewCodeBlockProps extends ComponentProps<'pre'> {
   readonly code: string;
   readonly diagram?: string;
   readonly diagramLimited: boolean;
-  readonly actions?: ReactNode;
 }
 
-export function PreviewCodeBlock({ language, code, diagram, diagramLimited, actions, children, ...props }: PreviewCodeBlockProps) {
+export function PreviewCodeBlock({ language, code, diagram, diagramLimited, children, ...props }: PreviewCodeBlockProps) {
   const blockId = useId();
   const modalTitleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -60,7 +59,6 @@ export function PreviewCodeBlock({ language, code, diagram, diagramLimited, acti
         </small>}
         <pre {...props}>{children}</pre>
       </>}
-      {actions}
     </div>
     {result?.url && <dialog ref={dialog} className="preview-diagram-dialog" aria-labelledby={modalTitleId}>
       <header>

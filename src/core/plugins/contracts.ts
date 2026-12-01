@@ -1,6 +1,7 @@
 import type { ExportFormat } from '../export/contracts.ts';
+import type { EditorFormattingActionId } from '../editor-commands.ts';
 
-export const PLUGIN_API_VERSION = '1.0.0' as const;
+export const PLUGIN_API_VERSION = '1.1.0' as const;
 
 export type PluginKind = 'theme' | 'markdown' | 'render-mode' | 'importer' | 'exporter' | 'command';
 export type PluginPermission = 'document.read' | 'document.transform' | 'export.create' | 'network.fetch';
@@ -15,6 +16,7 @@ export interface PluginManifest {
   readonly entry: string;
   readonly contributes: readonly string[];
   readonly commandLabels?: Readonly<Record<string, string>>;
+  readonly formattingToolbar?: readonly EditorFormattingActionId[];
   readonly permissions: readonly PluginPermission[];
   readonly dependencies: Readonly<Record<string, string>>;
 }
@@ -41,6 +43,7 @@ export interface MarkdownExtensionContribution {
   readonly syntax: string;
   readonly label: string;
   readonly detect: (source: string) => boolean;
+  readonly rawHtml?: boolean;
 }
 
 export interface RenderModeContribution {

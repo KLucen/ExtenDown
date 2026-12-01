@@ -4,9 +4,12 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import remarkParse from 'remark-parse';
 import { unified } from 'unified';
+import { remarkHighlightSyntax } from './markdown-highlight.ts';
 
-const processor = unified().use(remarkParse).use(remarkGfm).use(remarkFrontmatter, 'yaml');
-const mathProcessor = processor().use(remarkMath);
+function processor(source: string) {
+  return unified().use(remarkParse).use(remarkGfm).use(remarkFrontmatter, 'yaml')
+    .use(remarkMath).use(remarkHighlightSyntax, { source });
+}
 
 /** Parser tree and exact source travel together. Consumers must not mutate the tree. */
 export interface MarkdownSnapshot {
@@ -16,19 +19,19 @@ export interface MarkdownSnapshot {
   readonly root: Root;
 }
 
-// Keep an active reading revision and its successor while a preview edit is
-// in flight. Separate dialects prevent optional math detection from evicting
-// the tree used by rendering and navigation.
-const snapshots: [MarkdownSnapshot[], MarkdownSnapshot[]] = [[], []];
+// Retain the active source revision and its immediate predecessor for preview edits.
+const snapshots: MarkdownSnapshot[] = [];
 
-export function parseMarkdownSnapshot(source: string, { math = false } = {}): MarkdownSnapshot {
-  const recent = snapshots[Number(math)];
-  const cached = recent.find(snapshot => snapshot.source === source);
+export function parseMarkdownSnapshot(source: string, _options: { readonly math?: boolean } = {}): MarkdownSnapshot {
+  const cached = snapshots.find(snapshot => snapshot.source === source);
   if (cached) return cached;
   const bomOffset = source.startsWith('\uFEFF') ? 1 : 0;
   const body = source.slice(bomOffset);
-  const snapshot: MarkdownSnapshot = { source, body, bomOffset, root: (math ? mathProcessor : processor).parse(body) as Root };
-  recent.unshift(snapshot);
-  if (recent.length > 2) recent.pop();
+  const coreProcessor = processor(body);
+  const root = coreProcessor.parse(body) as Root;
+  const transformed = coreProcessor.runSync(root) as Root;
+  const snapshot: MarkdownSnapshot = { source, body, bomOffset, root: transformed };
+  snapshots.unshift(snapshot);
+  if (snapshots.length > 2) snapshots.pop();
   return snapshot;
 }

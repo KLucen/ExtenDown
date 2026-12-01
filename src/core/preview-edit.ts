@@ -15,7 +15,9 @@ export interface PreviewSourcePatch extends PreviewSourceSpan {
   readonly insert: string;
 }
 
-export const PREVIEW_FORMAT_COMMANDS = ['format.bold', 'format.italic', 'format.link', 'format.strike', 'format.inline-code'] as const;
+export const PREVIEW_FORMAT_COMMANDS = [
+  'format.bold', 'format.italic', 'format.underline', 'format.highlight', 'format.link', 'format.strike', 'format.inline-code',
+] as const;
 export type PreviewFormatCommand = typeof PREVIEW_FORMAT_COMMANDS[number];
 
 export type PreviewTableAlignment = 'left' | 'right' | 'center' | null;
@@ -128,7 +130,6 @@ export function collectPreviewEdits(source: string | MarkdownSnapshot, math = fa
   const listParagraphs = new Map<number, NonNullable<Paragraph['position']>>();
   const tasks = new Map<number, PreviewSourcePatch>();
   const tables = new Map<number, { span: PreviewSourceSpan; editable?: EditablePreviewTable }>();
-  const code = new Map<number, { span: PreviewSourceSpan; label: string }>();
   const equations = new Map<number, { span: PreviewSourceSpan; display: boolean }>();
 
   const visit = (node: Nodes, parent: Nodes): void => {
@@ -159,9 +160,6 @@ export function collectPreviewEdits(source: string | MarkdownSnapshot, math = fa
         const lineEnding = /\r\n|\n|\r/u.exec(span.expected)?.[0] ?? '\n';
         tables.set(start, { span, editable: draft ? { ...span, draft, indentation, lineEnding } : undefined });
       }
-      if (node.type === 'code') {
-        code.set(start, { span, label: node.lang?.toLowerCase() === 'mermaid' ? '编辑 Mermaid 源码' : '编辑代码块源码' });
-      }
       if (node.type === 'math' || node.type === 'inlineMath') {
         equations.set(start, { span, display: node.type === 'math' });
       }
@@ -169,7 +167,7 @@ export function collectPreviewEdits(source: string | MarkdownSnapshot, math = fa
     if ('children' in node) node.children.forEach(child => visit(child, node));
   };
   snapshot.root.children.forEach(node => visit(node, snapshot.root));
-  return { text, paragraphs, leaves, listParagraphs, tasks, tables, code, equations };
+  return { text, paragraphs, leaves, listParagraphs, tasks, tables, equations };
 }
 
 export function buildPreviewTextPatch(source: string, blockStart: number, previous: string, next: string, math: boolean,

@@ -7,8 +7,7 @@ export const COMPONENT_CATEGORIES = {
 } as const;
 
 export const OFFICIAL_COMPONENTS = [
-  { id: 'math', category: 'writing', name: '数学公式', aliases: 'math katex latex 矩阵 equation', description: '显示 LaTeX 行内和块级公式', entries: ['math-engine.ts'] },
-  { id: 'mermaid', category: 'writing', name: 'Mermaid 图表', aliases: '画流程图 时序图 甘特图 diagram flowchart', description: '从 Markdown 围栏绘制流程图和时序图', entries: ['mermaid-engine.ts'] },
+  { id: 'raw-html', category: 'writing', name: 'HTML 内容渲染', aliases: '原生 HTML 网页文档 div', description: '在安全范围内渲染 Markdown 中的 HTML 标签', entries: ['raw-html.ts'] },
   { id: 'languages', category: 'writing', name: '额外代码语言', aliases: '高亮 代码着色 c++ go java powershell syntax', description: '为更多语言的代码块着色', entries: ['additional-languages.ts'] },
   { id: 'html', category: 'export', name: 'HTML 导出', aliases: '网页 离线 web', description: '生成可离线浏览的网页', entries: ['save-html-export.ts'] },
   { id: 'pdf', category: 'export', name: 'PDF 导出', aliases: '分页 打印', description: '生成分页的 PDF', entries: ['raster-export.ts', 'pdf-engine.ts'] },

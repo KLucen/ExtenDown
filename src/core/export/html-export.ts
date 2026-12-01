@@ -1,7 +1,7 @@
 import type { Element, Nodes } from 'hast';
-import { hasMermaidExtension, MAX_MERMAID_DIAGRAMS, mermaidSource, renderMermaidImage } from '../plugins/mermaid.ts';
+import { MAX_MERMAID_DIAGRAMS, mermaidSource, renderMermaidImage } from '../plugins/mermaid.ts';
 import { extraLanguagesExtension } from '../plugins/builtin.ts';
-import { hasMathExtension, loadAdditionalLanguages, loadMathRenderer, READING_EXTENSION_CSS } from '../plugins/reading-extensions.ts';
+import { loadAdditionalLanguages, READING_EXTENSION_CSS } from '../plugins/reading-extensions.ts';
 import { buildPreviewProjection } from '../preview-projection.ts';
 import {
   ExportError,
@@ -119,7 +119,7 @@ function* elements(node: Nodes): Generator<Element> {
 async function resolveImages(root: Nodes, snapshot: DocumentSnapshot): Promise<ExportImages> {
   const local = new WeakMap<Element, string>();
   const diagrams = new WeakMap<Element, string>();
-  const allowMermaid = typeof document !== 'undefined' && hasMermaidExtension(snapshot);
+  const allowMermaid = typeof document !== 'undefined';
   if (!snapshot.resolveImage && !allowMermaid) return { local, diagrams };
   let remaining = MAX_EMBEDDED_IMAGE_CHARACTERS;
   let diagramCount = 0;
@@ -173,10 +173,7 @@ function compileContent(
 }
 
 export async function prepareExportContent(snapshot: Readonly<DocumentSnapshot>): Promise<ExportContent> {
-  await Promise.all([
-    hasMathExtension(snapshot) && loadMathRenderer(),
-    snapshot.extensions?.some(item => item.id === extraLanguagesExtension.id) && loadAdditionalLanguages(),
-  ]);
+  if (snapshot.extensions?.some(item => item.id === extraLanguagesExtension.id)) await loadAdditionalLanguages();
   const document = prepareExportDocument(snapshot);
   return compileContent(document, await resolveImages(document.root, snapshot));
 }

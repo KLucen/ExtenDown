@@ -1,6 +1,5 @@
 import type { Element } from 'hast';
-import { mermaidMarkdownExtension } from './builtin.ts';
-import type { ReadingOptions } from './reading-extensions.ts';
+import { createMermaid } from './mermaid-engine.ts';
 
 export const MAX_MERMAID_DIAGRAMS = 16;
 const MAX_SOURCE_LENGTH = 8_000;
@@ -8,10 +7,6 @@ const MAX_SVG_BYTES = 512 * 1024;
 const cache = new Map<string, Promise<string>>();
 let engineRequest: ReturnType<typeof loadEngine> | undefined;
 let diagramNumber = 0;
-
-export function hasMermaidExtension(options: ReadingOptions): boolean {
-  return options.extensions?.some(extension => extension.id === mermaidMarkdownExtension.id) ?? false;
-}
 
 export function mermaidSource(node: Element): string | undefined {
   if (node.tagName !== 'pre') return undefined;
@@ -23,7 +18,6 @@ export function mermaidSource(node: Element): string | undefined {
 }
 
 async function loadEngine() {
-  const { createMermaid } = await import('./mermaid-engine.ts');
   const mermaid = createMermaid();
   mermaid.initialize({
     startOnLoad: false,

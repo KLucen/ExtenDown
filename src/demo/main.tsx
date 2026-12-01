@@ -3,18 +3,21 @@ import { StateEffect } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { StrictMode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { StrictMode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { editorSelectionPosition, markdownToEditorText } from '../core/editor-text';
-import { buildSourceCommandPatch, EDITOR_COMMANDS, isSourceCommand, shortcutLabel, type EditorCommand, type EditorCommandId, type SourcePatch } from '../core/editor-commands';
+import {
+  buildSourceCommandPatch, EDITOR_COMMANDS, isSourceCommand, shortcutLabel, type EditorCommand,
+  type EditorCommandId, type EditorFormattingActionId, type SourcePatch,
+} from '../core/editor-commands';
 import type { DocumentSnapshot } from '../core/export';
 import { projectSourceOutline } from '../core/source-outline';
 import { parseMarkdownSnapshot } from '../core/markdown-snapshot';
 import { sectionsFromSnapshot } from '../core/sections';
-import { builtinMathModule, builtinMermaidModule, extraLanguagesExtension } from '../core/plugins/builtin';
-import type { Nodes } from 'mdast';
+import { extraLanguagesExtension } from '../core/plugins/builtin';
 import { ExportDialog } from '../renderer/export-dialog';
 import { MarkdownPreview, type PreviewEditing, type PreviewSourceRange } from '../renderer/markdown-preview';
+import { FormattingToolbar } from '../renderer/source-command-menu';
 import { SourceSurface } from '../renderer/source-surface';
 import type { SourceSurfaceHandle } from '../renderer/source-surface';
 import { useDocument } from './document-session';
@@ -28,26 +31,13 @@ import { ReadingSearch, usePreviewJump, useSplitScroll } from './preview-navigat
 import './style.css';
 
 type ViewMode = 'source' | 'split' | 'preview';
+type FormattingSelection = { readonly kind: 'source' } | { readonly kind: 'preview'; readonly blockStart: number } | null;
 const MODES = [
   { value: 'source', label: '源码' },
   { value: 'split', label: '并排' },
   { value: 'preview', label: '预览' },
 ] as const;
 const EXTRA_FENCE_LANGUAGES = ['c', 'cpp', 'csharp', 'go', 'java', 'lua', 'markdown', 'powershell'];
-
-function detectOptionalSyntax(source: string, mathActive: boolean, mermaidActive: boolean) {
-  const found = new Set<'math' | 'mermaid'>();
-  const detectMath = !mathActive && source.indexOf('$') !== source.lastIndexOf('$');
-  if (!detectMath && mermaidActive) return found;
-  const { root } = parseMarkdownSnapshot(source, { math: mathActive || detectMath });
-  function visit(node: Nodes) {
-    if (!mathActive && (node.type === 'math' || node.type === 'inlineMath')) found.add('math');
-    if (!mermaidActive && node.type === 'code' && node.lang?.toLowerCase() === 'mermaid') found.add('mermaid');
-    if ('children' in node) node.children.forEach(visit);
-  }
-  visit(root);
-  return found;
-}
 
 function App() {
   const surface = useRef<SourceSurfaceHandle>(null);
@@ -70,10 +60,24 @@ function App() {
   const { view, source, selection, desktop, dirty, pending, confirmClose } = session;
   const plugins = useExtensions();
   const scriptPlugins = useScriptPlugins();
+  const formattingToolbar = [...new Set(scriptPlugins.records.flatMap(record =>
+    record.enabled ? record.current.manifest.formattingToolbar ?? [] : []))] as EditorFormattingActionId[];
   const windowsChrome = desktop && /\bWindows\b/u.test(navigator.userAgent);
   const [mode, setMode] = useState<ViewMode>('split');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const shortcuts = useShortcuts();
+  const [formattingSelection, setFormattingSelection] = useState<FormattingSelection>(null);
+  const [previewFormatRequest, setPreviewFormatRequest] = useState<{
+    readonly sequence: number;
+    readonly command: EditorFormattingActionId;
+  }>();
+  const previewFormatSequence = useRef(0);
+  const updatePreviewFormattingSelection = useCallback((blockStart: number, selected: boolean) => {
+    setFormattingSelection(current => {
+      if (selected) return { kind: 'preview', blockStart };
+      return current?.kind === 'preview' && current.blockStart === blockStart ? null : current;
+    });
+  }, []);
   const [settings, setSettings] = useState<{ tab: 'general' | 'plugins' | 'shortcuts'; query?: string } | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [scriptCommand, setScriptCommand] = useState<string | null>(null);
@@ -85,6 +89,10 @@ function App() {
   const [searchMode, setSearchMode] = useState<'find' | 'replace' | 'reading' | null>(null);
   const [syncScroll, setSyncScroll] = useState(true);
   const [presentation, setPresentation] = useState(false);
+  useEffect(() => {
+    setFormattingSelection(null);
+    setPreviewFormatRequest(undefined);
+  }, [view.key]);
   const mixed = view.format.lineEnding === 'mixed';
   const focused = presentation && plugins.focusAvailable;
   const activeMode = focused ? 'preview' : mode;
@@ -94,21 +102,16 @@ function App() {
   // preview still exposes ranges from an older revision, which makes edits
   // appear stale and can invalidate the block after an Enter split.
   const previewSource = source;
-  const mathActive = plugins.markdown.some(item => item.id === builtinMathModule.manifest.id);
-  const mermaidActive = plugins.markdown.some(item => item.id === builtinMermaidModule.manifest.id);
   const outline = useMemo(() => outlineOpen
-    ? projectSourceOutline(sectionsFromSnapshot(parseMarkdownSnapshot(previewSource, { math: mathActive }))) : [],
-  [previewSource, outlineOpen, mathActive]);
+    ? projectSourceOutline(sectionsFromSnapshot(parseMarkdownSnapshot(previewSource))) : [],
+  [previewSource, outlineOpen]);
   const cursor = useMemo(() => editorSelectionPosition(source, selection.start, selection.end), [source, selection]);
   const resolveImage = session.resolveImage;
   const fenceLanguages = useMemo(() => [
     ...(plugins.markdown.some(item => item.id === extraLanguagesExtension.id) ? EXTRA_FENCE_LANGUAGES : []),
-    ...(plugins.markdown.some(item => item.id === builtinMermaidModule.manifest.id) ? ['mermaid'] : []),
+    'mermaid',
   ], [plugins.markdown]);
   const previewVisible = activeMode !== 'source';
-  const optionalSyntax = useMemo(() => previewVisible && plugins.componentsReady
-    ? detectOptionalSyntax(previewSource, mathActive, mermaidActive) : new Set<'math' | 'mermaid'>(),
-  [previewSource, previewVisible, plugins.componentsReady, mathActive, mermaidActive]);
   const previewJump = usePreviewJump(readingPane, view.key, revision, previewVisible);
 
   useLayoutEffect(() => {
@@ -262,6 +265,18 @@ function App() {
     const command = commands.find(item => item.id === id);
     if (command?.enabled) command.run();
   }
+  const formattingSelectionAvailable = formattingSelection?.kind === 'source'
+    ? activeMode !== 'preview' && selection.start !== selection.end
+    : formattingSelection?.kind === 'preview' && activeMode !== 'source';
+  const formattingActionsDisabled = !writable || focused || !formattingSelectionAvailable;
+  function runFormattingAction(id: EditorFormattingActionId) {
+    if (formattingActionsDisabled) return;
+    if (formattingSelection?.kind === 'preview') {
+      setPreviewFormatRequest({ sequence: ++previewFormatSequence.current, command: id });
+      return;
+    }
+    runCommand(id);
+  }
   const shortcut = (id: EditorCommandId) => shortcutLabel(EDITOR_COMMANDS[id], shortcuts.overrides, shortcuts.mac);
   useCommandShortcuts({
     commands, shortcuts, blocked: Boolean(settings || exportSnapshot || paletteOpen || scriptCommand !== null || convertLineEndings || confirmClose),
@@ -289,6 +304,8 @@ function App() {
     current: true,
     writable: writable && !focused,
     shortcuts: shortcuts.overrides,
+    formatRequest: previewFormatRequest,
+    onFormatSelectionChange: updatePreviewFormattingSelection,
     onEdit: request => {
       if (!writable || !previewRangeCurrent(request)) return null;
       const applied = surface.current?.applyPatch({
@@ -312,7 +329,8 @@ function App() {
     },
   };
   return (
-    <div className="app" style={plugins.style} data-dark={plugins.dark}>
+    <div className="app" style={plugins.style} data-dark={plugins.dark}
+      data-formatting-toolbar={formattingToolbar.length > 0 || undefined}>
       <header className="topbar">
         <button className="sidebar-toggle" type="button" aria-label={sidebarOpen ? '收起侧栏' : '展开侧栏'}
           aria-controls="view-sidebar" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(value => !value)}>
@@ -362,6 +380,9 @@ function App() {
           <button type="button" aria-label="关闭窗口" onClick={() => windowAction('close')}>×</button>
         </div>}
       </header>
+      {formattingToolbar.length > 0 && <FormattingToolbar formattingToolbar={formattingToolbar}
+        disabled={formattingActionsDisabled} preserveSelection={formattingSelection?.kind === 'preview'}
+        onCommand={runFormattingAction} />}
       <main className="shell" data-expanded={sidebarOpen} data-presentation={focused}>
         <aside id="view-sidebar" className="sidebar" aria-label="编辑视图" hidden={!sidebarOpen}>
           <div className="mode-list">
@@ -398,20 +419,20 @@ function App() {
           <div className="workspace" data-mode={activeMode}>
             <section className="pane source-pane" aria-label="源码编辑" hidden={activeMode === 'preview'} ref={sourcePane}>
               <SourceSurface ref={surface} documentKey={String(view.key)} documentName={view.name}
-                value={source} readOnly={mixed || pending} softWrap onChange={session.edit}
+                value={source} readOnly={mixed || pending} softWrap onChange={(value, next) => {
+                  session.edit(value, next);
+                  setFormattingSelection(next.start !== next.end ? { kind: 'source' } : null);
+                }}
                 additionalFenceLanguages={fenceLanguages}
-                onSelect={session.setSelection} onKeyDown={event => {
+                onSelect={next => {
+                  session.setSelection(next);
+                  setFormattingSelection(next.start !== next.end ? { kind: 'source' } : null);
+                }} onKeyDown={event => {
                   if (event.key === 'Escape' && searchMode) setSearchMode(null);
                 }} onCommand={runCommand} shortcuts={shortcuts.overrides} />
             </section>
             {activeMode !== 'source' && <section className="pane preview-pane" aria-label="排版预览">
               <div className="reading-scroll" tabIndex={0} ref={readingPane}>
-                {plugins.componentsReady && optionalSyntax.size > 0 && <div className="extension-hints">
-                  {[...optionalSyntax].map(id => <button className="setting-action" type="button" key={id}
-                    onClick={() => openSettings('plugins', id === 'math' ? '数学公式' : 'Mermaid')}>
-                    {id === 'math' ? '数学公式' : 'Mermaid'} · {plugins.components.has(id) ? '查看启用状态' : '未安装'}
-                  </button>)}
-                </div>}
                 <MarkdownPreview key={view.key} source={previewSource} extensions={plugins.markdown} resolveImage={resolveImage}
                   onOpenLink={desktop ? session.openPreviewLink : undefined}
                   editing={!focused ? editing : undefined} />

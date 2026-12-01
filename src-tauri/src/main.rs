@@ -560,7 +560,7 @@ fn main() {
             }
         }))
         .setup(|app| {
-            components::start_initial_installations(app.handle());
+            components::restore_selected_components(app.handle());
             let cwd = std::env::current_dir()?;
             let paths = argument_paths(std::env::args_os().skip(1).map(PathBuf::from), &cwd);
             let mut paths = paths.into_iter();

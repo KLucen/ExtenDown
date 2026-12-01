@@ -1,6 +1,6 @@
 {
   "name": "extendown",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "private": true,
   "license": "UNLICENSED",
   "description": "ExtenDown Markdown editor desktop application",
@@ -33,6 +33,7 @@
     "katex": "0.19.1",
     "mdast-util-to-string": "4.0.0",
     "mermaid": "12.3.0",
+    "micromark-util-decode-string": "2.0.1",
     "pdf-lib": "1.17.1",
     "quickjs-emscripten-core": "0.32.0",
     "react": "19.3.0",

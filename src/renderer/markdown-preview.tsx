@@ -121,8 +121,16 @@ interface PreviewEditControls {
   readonly setActivity: (kind: PreviewActivity, active: boolean) => void;
   readonly report: (offset: number, reason: string, draft?: string) => void;
   readonly apply: (patch: PreviewPatch, version: PreviewVersion) => boolean;
-  readonly openSource: (span: PreviewSourceSpan) => void;
-  readonly openTable: (table: EditablePreviewTable) => void;
+}
+
+interface PreviewBlockMenuRequest {
+  readonly version: PreviewVersion;
+  readonly returnFocus: HTMLElement | MathMLElement;
+  readonly x: number;
+  readonly y: number;
+  readonly span: PreviewSourceSpan;
+  readonly sourceLabel: string;
+  readonly table?: EditablePreviewTable;
 }
 
 const PreviewEditContext = createContext<PreviewEditControls | null>(null);
@@ -269,27 +277,66 @@ function PreviewTask({ checked }: { readonly checked?: boolean }) {
     }} />;
 }
 
-function PreviewBlockActions({ span, label, inline = false, table }: {
-  readonly span: PreviewSourceSpan;
-  readonly label: string;
-  readonly inline?: boolean;
-  readonly table?: EditablePreviewTable;
+function PreviewBlockMenu({ request, onClose, onOpenSource, onOpenTable }: {
+  readonly request: PreviewBlockMenuRequest;
+  readonly onClose: () => void;
+  readonly onOpenSource: () => void;
+  readonly onOpenTable: (table: EditablePreviewTable) => void;
 }) {
-  const controls = useContext(PreviewEditContext);
-  if (!controls) return null;
-  return <span className="preview-block-actions" data-inline={inline}>
-    {table && <button type="button" disabled={!controls.ready} onClick={() => controls.openTable(table)}>编辑表格</button>}
-    <button type="button" disabled={!controls.ready} onClick={() => controls.openSource(span)}>{label}</button>
-  </span>;
-}
+  const menu = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const element = menu.current;
+    if (!element) return;
+    const { width, height } = element.getBoundingClientRect();
+    element.style.left = `${Math.max(6, Math.min(request.x, window.innerWidth - width - 6))}px`;
+    element.style.top = `${Math.max(6, Math.min(request.y, window.innerHeight - height - 6))}px`;
+    element.querySelector('button')?.focus({ preventScroll: true });
+  }, [request]);
+  useEffect(() => {
+    function onOutside(event: Event) {
+      if (event.target instanceof Node && !menu.current?.contains(event.target)) onClose();
+    }
+    window.addEventListener('pointerdown', onOutside, true);
+    window.addEventListener('scroll', onOutside, true);
+    window.addEventListener('resize', onClose);
+    return () => {
+      window.removeEventListener('pointerdown', onOutside, true);
+      window.removeEventListener('scroll', onOutside, true);
+      window.removeEventListener('resize', onClose);
+    };
+  }, [onClose]);
 
-function PreviewEquation({ children, equation }: {
-  readonly children: ReactNode;
-  readonly equation?: { span: PreviewSourceSpan; display: boolean };
-}) {
-  if (!equation) return children;
-  const actions = <PreviewBlockActions span={equation.span} label="编辑公式源码" inline={!equation.display} />;
-  return equation.display ? <>{children}{actions}</> : <span className="preview-inline-equation">{children}{actions}</span>;
+  const returnToAnchor = () => {
+    onClose();
+    if (request.returnFocus.isConnected) request.returnFocus.focus({ preventScroll: true });
+  };
+  const { table } = request;
+  return <div ref={menu} className="preview-block-menu" role="menu" aria-label={table ? '表格操作' : '预览操作'}
+    onContextMenu={event => event.preventDefault()} onBlur={event => {
+      if (!event.currentTarget.contains(event.relatedTarget)) onClose();
+    }} onKeyDown={event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        returnToAnchor();
+      }
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const items = Array.from(event.currentTarget.querySelectorAll('button'));
+      const index = items.indexOf(event.target as HTMLButtonElement);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+        : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      items[next]?.focus();
+    }}>
+    {table && <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
+      returnToAnchor();
+      onOpenTable(table);
+    }}>编辑表格</button>}
+    <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
+      returnToAnchor();
+      onOpenSource();
+    }}>{request.sourceLabel}</button>
+  </div>;
 }
 
 function activePreviewSelection(offset: number | undefined) {
@@ -384,6 +431,8 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
   const [activeTable, setActiveTable] = useState<{ table: EditablePreviewTable; version: PreviewVersion }>();
   const [activeCell, setActiveCell] = useState<ActiveCell>();
   const [feedback, setFeedback] = useState<{ reason: string; draft?: string }>();
+  const [blockMenu, setBlockMenu] = useState<PreviewBlockMenuRequest>();
+  const closeBlockMenu = useCallback(() => setBlockMenu(undefined), []);
   const authority = useRef(editing);
   authority.current = editing;
   // A new desktop link callback must not remount contenteditable on every keystroke.
@@ -471,6 +520,28 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     return activeEdit.accepted.source.length - activeEdit.source.length;
   };
   const ready = Boolean(editing?.writable && editing.current && !activeText && !activeTable && !activeCell);
+  const currentBlockMenu = blockMenu && ready && blockMenu.version.documentKey === editing?.documentKey &&
+    blockMenu.version.revision === editing?.revision ? blockMenu : undefined;
+  const openBlockMenu = (target: EventTarget, position?: { x: number; y: number }) => {
+    if (!editing || !ready || !(target instanceof Element)) return false;
+    const anchor = target.closest<HTMLElement | MathMLElement>('[data-preview-table], [data-preview-equation]');
+    if (!anchor || !article.current?.contains(anchor)) return false;
+    const tableOffset = anchor.getAttribute('data-preview-table');
+    const equationOffset = anchor.getAttribute('data-preview-equation');
+    const table = tableOffset === null ? undefined : edits?.tables.get(Number(tableOffset));
+    const equation = equationOffset === null ? undefined : edits?.equations.get(Number(equationOffset));
+    const span = table?.span ?? equation?.span;
+    if (!span) return false;
+    const bounds = anchor.getBoundingClientRect();
+    const focusTarget = target.closest<HTMLElement | MathMLElement>('[tabindex]');
+    setBlockMenu({
+      version: { documentKey: editing.documentKey, revision: editing.revision },
+      returnFocus: focusTarget && anchor.contains(focusTarget) ? focusTarget : anchor,
+      span, x: position?.x ?? bounds.left, y: position?.y ?? bounds.bottom,
+      table: table?.editable, sourceLabel: table ? '编辑表格源码' : '编辑公式源码',
+    });
+    return true;
+  };
   const startCell = (cell: EditablePreviewCell, initialCaret?: number) => {
     if (!editing || !ready) return;
     setFeedback(undefined);
@@ -568,15 +639,6 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     },
     setDraft, setActivity, report,
     apply,
-    openSource: span => {
-      if (!editing.onOpenSource({ ...span, documentKey: editing.documentKey, revision: editing.revision })) {
-        setFeedback({ reason: '预览对应的源文档已变化，请等待刷新后重试。' });
-      }
-    },
-    openTable: table => {
-      setFeedback(undefined);
-      setActiveTable({ table, version: editing });
-    },
   } : null;
   const cellControls: PreviewCellControls | null = editing?.writable ? {
     documentKey: editing.documentKey,
@@ -608,6 +670,11 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
       return <PreviewText {...props} as={Tag} offset={offset}
         text={exactPreviewText(node, offset === undefined ? undefined : edits?.text.get(offset))}
         id={id} tabIndex={id ? -1 : undefined}>{children}</PreviewText>;
+    };
+    const equationMenuTarget = (offset: number | undefined, display?: boolean) => {
+      const equation = offset === undefined ? undefined : edits?.equations.get(offset);
+      if (!equation || (display !== undefined && equation.display !== display)) return undefined;
+      return { 'data-preview-equation': offset, tabIndex: 0, 'aria-keyshortcuts': 'Shift+F10' };
     };
 
     return {
@@ -663,13 +730,11 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
       input: ({ type, checked }) => type === 'checkbox' ? <PreviewTask checked={checked} /> : null,
       table: ({ node, children, ...props }) => {
         const offset = node?.position?.start.offset;
-        const table = offset === undefined ? undefined : edits?.tables.get(offset);
-        return <>
-          <div className="table-scroll" role="region" aria-label="表格，可水平滚动" tabIndex={0}>
-            <table {...props}>{children}</table>
-          </div>
-          {table && <PreviewBlockActions span={table.span} label="编辑表格源码" table={table.editable} />}
-        </>;
+        const hasActions = offset !== undefined && edits?.tables.has(offset);
+        return <div className="table-scroll" role="region" aria-label="表格，可水平滚动" tabIndex={0}
+          data-preview-table={hasActions ? offset : undefined} aria-keyshortcuts={hasActions ? 'Shift+F10' : undefined}>
+          <table {...props}>{children}</table>
+        </div>;
       },
       tr: ({ node, children, ...props }) => {
         const offset = node?.position?.start.offset;
@@ -684,11 +749,8 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
         const diagram = node ? diagrams?.get(node) : undefined;
         const offset = node?.position?.start.offset;
         const block = offset === undefined ? undefined : markdownCode.get(offset);
-        const equation = offset === undefined ? undefined : edits?.equations.get(offset);
         const codeProps = { ...props, tabIndex: 0, 'aria-label': '代码块，可水平滚动' };
-        if (!block || equation) {
-          return <PreviewEquation equation={equation}><pre {...codeProps}>{children}</pre></PreviewEquation>;
-        }
+        if (!block) return <pre {...codeProps} {...equationMenuTarget(offset, true)}>{children}</pre>;
         return <PreviewCodeBlock {...codeProps} language={block.language} code={block.value} diagram={diagram}
           diagramLimited={Boolean(!diagram && diagrams?.size === MAX_MERMAID_DIAGRAMS && node && mermaidSource(node))}>
           {children}
@@ -696,20 +758,29 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
       },
       code: ({ node, children, ...props }) => {
         const offset = node?.position?.start.offset;
-        const equation = offset === undefined ? undefined : edits?.equations.get(offset);
-        return <PreviewEquation equation={equation?.display ? undefined : equation}><code {...props}>{children}</code></PreviewEquation>;
+        return <code {...props} {...equationMenuTarget(offset, false)}>{children}</code>;
       },
-      math: ({ node, children, ...props }: ExtraProps & { children?: ReactNode }) => {
-        const offset = node?.position?.start.offset;
-        const equation = offset === undefined ? undefined : edits?.equations.get(offset);
-        return <PreviewEquation equation={equation}>{createElement('math', props, children)}</PreviewEquation>;
-      },
+      math: ({ node, children, ...props }: ExtraProps & { children?: ReactNode }) =>
+        createElement('math', { ...props, ...equationMenuTarget(node?.position?.start.offset) }, children),
     };
   }, [diagrams, draft?.container, edits, markdownCode, canOpenLink, previewId, projection, resolveImage, tableCells]);
 
   return <>
     <style>{READING_EXTENSION_CSS}</style>
     <article className="markdown-body" aria-label="Markdown 阅读预览" ref={article}
+      onContextMenu={event => {
+        if (!event.defaultPrevented && openBlockMenu(event.target, { x: event.clientX, y: event.clientY })) {
+          event.preventDefault();
+        }
+      }}
+      onKeyDown={event => {
+        const contextKey = event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10');
+        if (!event.defaultPrevented && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 &&
+          contextKey && openBlockMenu(event.target)) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
       onPointerDownCapture={event => {
         cellPress.current = null;
         textPress.current = null;
@@ -779,6 +850,16 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
         </PreviewCellContext.Provider>
       </PreviewEditContext.Provider>
     </article>
+    {currentBlockMenu && <PreviewBlockMenu request={currentBlockMenu} onClose={closeBlockMenu}
+      onOpenSource={() => {
+        if (!editing?.onOpenSource({ ...currentBlockMenu.span, ...currentBlockMenu.version })) {
+          setFeedback({ reason: '预览对应的源文档已变化，请等待刷新后重试。' });
+        }
+      }}
+      onOpenTable={table => {
+        setFeedback(undefined);
+        setActiveTable({ table, version: currentBlockMenu.version });
+      }} />}
     {activeTable && <PreviewTableEditor table={activeTable.table} onApply={patch => apply(patch, activeTable.version)}
       onClose={() => setActiveTable(undefined)} onDraftChange={setDraft}
       onCompositionChange={active => setActivity('composing', active)} />}

@@ -33,9 +33,9 @@ import './style.css';
 type ViewMode = 'source' | 'split' | 'preview';
 type FormattingSelection = { readonly kind: 'source' } | { readonly kind: 'preview'; readonly blockStart: number } | null;
 const MODES = [
-  { value: 'source', label: '源码' },
-  { value: 'split', label: '并排' },
-  { value: 'preview', label: '预览' },
+  { value: 'source', label: '源码', icon: 'm6 4-4 4 4 4m4-8 4 4-4 4' },
+  { value: 'split', label: '并排', icon: 'M8 3v10M2 3h12v10H2z' },
+  { value: 'preview', label: '预览', icon: 'M1 8s2.5-4 7-4 7 4 7 4-2.5 4-7 4-7-4-7-4Zm8.5 0a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Z' },
 ] as const;
 const EXTRA_FENCE_LANGUAGES = ['c', 'cpp', 'csharp', 'go', 'java', 'lua', 'markdown', 'powershell'];
 
@@ -64,7 +64,7 @@ function App() {
     record.enabled ? record.current.manifest.formattingToolbar ?? [] : []))] as EditorFormattingActionId[];
   const windowsChrome = desktop && /\bWindows\b/u.test(navigator.userAgent);
   const [mode, setMode] = useState<ViewMode>('split');
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [outlineOpen, setOutlineOpen] = useState(true);
   const shortcuts = useShortcuts();
   const [formattingSelection, setFormattingSelection] = useState<FormattingSelection>(null);
   const [previewFormatRequest, setPreviewFormatRequest] = useState<{
@@ -84,7 +84,6 @@ function App() {
   const [scriptHistory, setScriptHistory] = useState<ScriptRunEntry[]>([]);
   const [exportSnapshot, setExportSnapshot] = useState<DocumentSnapshot | null>(null);
   const [convertLineEndings, setConvertLineEndings] = useState(false);
-  const [outlineOpen, setOutlineOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [searchMode, setSearchMode] = useState<'find' | 'replace' | 'reading' | null>(null);
   const [syncScroll, setSyncScroll] = useState(true);
@@ -332,8 +331,9 @@ function App() {
     <div className="app" style={plugins.style} data-dark={plugins.dark}
       data-formatting-toolbar={formattingToolbar.length > 0 || undefined}>
       <header className="topbar">
-        <button className="sidebar-toggle" type="button" aria-label={sidebarOpen ? '收起侧栏' : '展开侧栏'}
-          aria-controls="view-sidebar" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(value => !value)}>
+        <button className="sidebar-toggle" type="button" aria-label={outlineOpen ? '收起文档目录' : '展开文档目录'}
+          title={outlineOpen ? '收起文档目录' : '展开文档目录'}
+          aria-controls="document-outline" aria-expanded={outlineOpen} onClick={() => runCommand('view.outline')}>
           <span className="sidebar-glyph" aria-hidden="true" />
         </button>
         <nav className="menus" aria-label="应用操作">
@@ -363,7 +363,6 @@ function App() {
             </div>
           </details>
           <button type="button" onClick={() => searchMode ? setSearchMode(null) : runCommand('edit.find')} aria-expanded={Boolean(searchMode)}>查找</button>
-          <button type="button" onClick={() => runCommand('view.outline')} aria-expanded={outlineOpen}>目录</button>
           {plugins.focusAvailable && <button type="button" aria-pressed={focused} onClick={() => {
             if (session.canLeaveInput()) setPresentation(value => !value);
           }}>专注</button>}
@@ -383,11 +382,18 @@ function App() {
       {formattingToolbar.length > 0 && <FormattingToolbar formattingToolbar={formattingToolbar}
         disabled={formattingActionsDisabled} preserveSelection={formattingSelection?.kind === 'preview'}
         onCommand={runFormattingAction} />}
-      <main className="shell" data-expanded={sidebarOpen} data-presentation={focused}>
-        <aside id="view-sidebar" className="sidebar" aria-label="编辑视图" hidden={!sidebarOpen}>
-          <div className="mode-list">
-            {MODES.map(item => <button key={item.value} type="button" aria-pressed={activeMode === item.value}
-              onClick={() => runCommand(`view.${item.value}`)}>{item.label}</button>)}
+      <main className="shell" data-expanded={outlineOpen} data-presentation={focused}>
+        <aside id="document-outline" className="outline" aria-labelledby="outline-title" hidden={!outlineOpen}>
+          <h2 id="outline-title" className="outline-title">文档目录</h2>
+          <div className="outline-scroll">
+            {outline.length ? <ul>{outline.map(heading => <li key={heading.key}>
+              <button type="button" title={heading.title}
+                style={{ paddingInlineStart: 8 + Math.min(heading.depth - 1, 5) * 8 }}
+                onClick={() => {
+                  if (activeMode !== 'preview') jump(heading.sourceOffset);
+                  else if (session.canLeaveInput()) previewJump(heading.sourceOffset);
+                }}>{heading.title}</button>
+            </li>)}</ul> : <p>文档暂无标题</p>}
           </div>
         </aside>
         {desktop && <WorkspacePanel open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} session={session}
@@ -438,28 +444,31 @@ function App() {
                   editing={!focused ? editing : undefined} />
               </div>
             </section>}
-            {outlineOpen && <aside className="outline" aria-label="文档目录">
-              <div className="outline-title">文档目录<button type="button" aria-label="关闭目录" onClick={() => setOutlineOpen(false)}>×</button></div>
-              {outline.length ? outline.map(heading => <button type="button" key={heading.key}
-                style={{ paddingInlineStart: 10 + Math.min(heading.depth - 1, 5) * 10 }}
-                onClick={() => {
-                  if (activeMode !== 'preview') jump(heading.sourceOffset);
-                  else if (session.canLeaveInput()) previewJump(heading.sourceOffset);
-                }}>{heading.title}</button>) : <p>文档暂无标题</p>}
-            </aside>}
           </div>
-          <footer className="statusbar">
-            <div className="status-actions">
-              <button type="button" onClick={() => moveHistory('undo')} disabled={mixed || pending} aria-label="撤销">↶</button>
-              <button type="button" onClick={() => moveHistory('redo')} disabled={mixed || pending} aria-label="重做">↷</button>
-              <span>行 {cursor.line}，列 {cursor.column}</span>
-              {activeMode === 'split' && <button type="button" aria-pressed={syncScroll}
-                onClick={() => setSyncScroll(value => !value)}>同步滚动</button>}
-            </div>
-            <span>UTF-8{view.format.bomByteLength === 3 ? ' BOM' : ''} · {view.format.lineEnding === 'none' ? '单行' : view.format.lineEnding.toUpperCase()}</span>
-          </footer>
         </section>
       </main>
+      <footer className="statusbar">
+        <div className="status-actions">
+          <button type="button" onClick={() => moveHistory('undo')} disabled={mixed || pending} aria-label="撤销">↶</button>
+          <button type="button" onClick={() => moveHistory('redo')} disabled={mixed || pending} aria-label="重做">↷</button>
+          <span>行 {cursor.line}，列 {cursor.column}</span>
+          {activeMode === 'split' && <button type="button" aria-pressed={syncScroll}
+            onClick={() => setSyncScroll(value => !value)}>同步滚动</button>}
+        </div>
+        <div className="status-actions">
+          <div className="status-view-modes" role="group" aria-label="编辑视图">
+            {MODES.map(item => <button key={item.value} type="button" aria-label={item.label}
+              title={item.label} aria-pressed={activeMode === item.value} disabled={pending}
+              onClick={() => runCommand(`view.${item.value}`)}>
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3"
+                strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d={item.icon} />
+              </svg>
+            </button>)}
+          </div>
+          <span>UTF-8{view.format.bomByteLength === 3 ? ' BOM' : ''} · {view.format.lineEnding === 'none' ? '单行' : view.format.lineEnding.toUpperCase()}</span>
+        </div>
+      </footer>
       <input ref={fileInput} type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" hidden onChange={event => {
         const file = event.currentTarget.files?.[0];
         event.currentTarget.value = '';

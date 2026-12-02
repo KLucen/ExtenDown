@@ -1,4 +1,4 @@
-.preview-block-actions button, .preview-edit-feedback button, .preview-table-dialog button {
+.preview-edit-feedback button, .preview-table-dialog button {
   border-radius: 4px;
   padding: 4px 8px;
   background: var(--surface-muted);
@@ -8,7 +8,7 @@
   background: var(--accent);
   color: var(--surface);
 }
-.preview-edit-feedback, .preview-block-actions {
+.preview-edit-feedback, .preview-block-menu {
   font: 12px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif;
 }
 .reader-editable-block { outline: 1px solid transparent; outline-offset: 4px; border-radius: 2px; cursor: text; }
@@ -23,9 +23,17 @@
 .reader-empty-block:empty:not(:focus)::before { content: "点击开始写作"; color: var(--text-muted); }
 .preview-blank-lines { block-size: calc(var(--preview-blank-lines) * 1lh); pointer-events: none; }
 .preview-cell-editor { display: block; min-height: 1.8em; }
-.preview-block-actions { display: flex; flex-wrap: wrap; gap: 5px; margin: -4px 0 12px; }
-.preview-block-actions[data-inline="true"] { display: inline-flex; margin: 0 .3em; vertical-align: middle; }
-.preview-block-actions button { color: var(--text-muted); }
+.preview-block-menu {
+  position: fixed; z-index: 5; display: grid; min-width: 120px; padding: 4px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--surface);
+  box-shadow: 0 7px 24px #1220192b;
+}
+.preview-block-menu button {
+  padding: 5px 8px; border-radius: 4px; background: transparent; text-align: start;
+}
+.preview-block-menu button:hover, .preview-block-menu button:focus {
+  background: var(--surface-muted); color: var(--accent);
+}
 .preview-edit-feedback {
   margin-block: 0 10px;
   padding: 8px;

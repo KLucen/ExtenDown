@@ -62,6 +62,12 @@
   background: var(--surface);
 }
 .preview-table-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin-top: 12px; }
+.preview-link-dialog { width: min(400px, calc(100% - 30px)); padding: 18px; }
+.preview-link-dialog h2 { margin: 0 0 12px; font-size: 17px; }
+.preview-link-dialog label { display: grid; gap: 5px; }
+.preview-link-dialog input { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); }
+.preview-link-dialog button { background: var(--surface-muted); border-radius: 4px; padding: 5px 10px; }
+.preview-link-dialog [role="alert"] { color: var(--warning); }
 .preview-code-card { margin: 1rem 0; }
 .preview-code-header, .preview-frontmatter summary, .preview-diagram-dialog header {
   color: var(--text-muted);

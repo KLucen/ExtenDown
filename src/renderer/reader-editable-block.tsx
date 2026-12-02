@@ -20,7 +20,6 @@ interface ReaderEditableBlockProps {
   readonly onStart?: () => void;
   readonly onFinish?: () => void;
   readonly onCancel?: () => void;
-  readonly onFormatKey?: (event: KeyboardEvent<HTMLElement>) => boolean;
   readonly onSplit?: (text: string, selection: EditorSelection, inline?: PreviewInlineText) => boolean;
   readonly children: ReactNode;
   readonly className?: string;
@@ -111,7 +110,6 @@ export function ReaderEditableBlock({
   onStart,
   onFinish,
   onCancel,
-  onFormatKey,
   onSplit,
   children,
   className,
@@ -245,10 +243,6 @@ export function ReaderEditableBlock({
       sessionRef.current?.restore();
       onCancel?.();
       onFinish?.();
-      return;
-    }
-    if (onFormatKey?.(event)) {
-      event.preventDefault();
       return;
     }
   };

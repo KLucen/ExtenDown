@@ -11,19 +11,24 @@ export interface SourceMenuPosition extends Point {
 
 const groups = [
   ['剪贴板', ['edit.cut', 'edit.copy', 'edit.paste']],
-  ['格式', ['format.bold', 'format.italic', 'format.link', 'format.strike', 'format.inline-code']],
+  ['格式', ['format.bold', 'format.italic', 'format.underline', 'format.strike', 'format.highlight', 'format.inline-code', 'format.link']],
   ['段落', ['paragraph.heading', 'paragraph.quote', 'paragraph.bullet', 'paragraph.task']],
   ['插入', ['insert.code', 'insert.table', 'insert.math', 'insert.mermaid']],
 ] as const;
 
-export function SourceCommandMenu({ position, selection, readOnly, shortcuts, onCommand, onBlock, onClose }: {
-  readonly position: SourceMenuPosition;
-  readonly selection: EditorSelection;
-  readonly readOnly: boolean;
+interface MenuAction {
+  readonly label: string;
+  readonly run: () => void;
+}
+
+export function SelectionCommandMenu({ position, label, shortcuts, isEnabled, onCommand, onClose, extraActions = [] }: {
+  readonly position: Point;
+  readonly label: string;
   readonly shortcuts: ShortcutOverrides;
+  readonly isEnabled: (id: EditorCommandId) => boolean;
   readonly onCommand: (id: EditorCommandId) => void;
-  readonly onBlock: (selection: EditorSelection, copy: boolean) => void;
   readonly onClose: (restoreFocus: boolean) => void;
+  readonly extraActions?: readonly MenuAction[];
 }) {
   const menu = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -49,10 +54,8 @@ export function SourceCommandMenu({ position, selection, readOnly, shortcuts, on
     };
   }, [onClose]);
 
-  const block = position.block;
   const mac = /Macintosh|Mac OS X/u.test(navigator.userAgent);
-  const empty = selection.start === selection.end;
-  return <div ref={menu} className="source-command-menu" role="menu" aria-label="源码编辑操作" tabIndex={-1}
+  return <div ref={menu} className="source-command-menu" role="menu" aria-label={label} tabIndex={-1}
     onContextMenu={event => event.preventDefault()} onKeyDown={event => {
       if (event.nativeEvent.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape' || event.key === 'Tab') {
@@ -67,19 +70,37 @@ export function SourceCommandMenu({ position, selection, readOnly, shortcuts, on
         : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
       buttons[next].focus();
     }}>
-    {block && <div role="group" aria-label={block.name}>
-      <small aria-hidden="true">{block.name}</small>
-      <button type="button" role="menuitem" tabIndex={-1} onClick={() => { onClose(true); onBlock(block.selection, false); }}>选择{block.name}</button>
-      <button type="button" role="menuitem" tabIndex={-1} onClick={() => { onClose(true); onBlock(block.selection, true); }}>复制{block.name}源码</button>
+    {extraActions.length > 0 && <div role="group" aria-label="文档操作">
+      {extraActions.map(action => <button type="button" role="menuitem" tabIndex={-1} key={action.label}
+        onClick={() => { onClose(true); action.run(); }}>{action.label}</button>)}
     </div>}
     {groups.map(([label, ids]) => <div role="group" key={label} aria-label={label}>
       <small aria-hidden="true">{label}</small>
       {ids.map(id => <button type="button" role="menuitem" key={id} tabIndex={-1}
-        disabled={id === 'edit.copy' ? empty : readOnly || (id === 'edit.cut' && empty)} onClick={() => { onClose(true); onCommand(id); }}>
+        disabled={!isEnabled(id)} onClick={() => { onClose(true); onCommand(id); }}>
         {EDITOR_COMMANDS[id].label}<kbd>{shortcutLabel(EDITOR_COMMANDS[id], shortcuts, mac)}</kbd>
       </button>)}
     </div>)}
   </div>;
+}
+
+export function SourceCommandMenu({ position, selection, readOnly, shortcuts, onCommand, onBlock, onClose }: {
+  readonly position: SourceMenuPosition;
+  readonly selection: EditorSelection;
+  readonly readOnly: boolean;
+  readonly shortcuts: ShortcutOverrides;
+  readonly onCommand: (id: EditorCommandId) => void;
+  readonly onBlock: (selection: EditorSelection, copy: boolean) => void;
+  readonly onClose: (restoreFocus: boolean) => void;
+}) {
+  const { block } = position;
+  const empty = selection.start === selection.end;
+  return <SelectionCommandMenu position={position} label="源码编辑操作" shortcuts={shortcuts}
+    isEnabled={id => id === 'edit.copy' ? !empty : !readOnly && (id !== 'edit.cut' || !empty)}
+    onCommand={onCommand} onClose={onClose} extraActions={block && [
+      { label: `选择${block.name}`, run: () => onBlock(block.selection, false) },
+      { label: `复制${block.name}源码`, run: () => onBlock(block.selection, true) },
+    ]} />;
 }
 
 export function FormattingToolbar({ formattingToolbar, disabled, preserveSelection, onCommand }: {

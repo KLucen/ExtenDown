@@ -10,7 +10,7 @@ function emptyParagraph(offset: number): Element {
   return { type: 'element', tagName: 'p', properties: { dataEmptyDraft: offset }, children: [] };
 }
 
-const anchorTags = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'hr', 'pre', 'li', 'blockquote', 'tr', 'table']);
+const anchorTags = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'hr', 'pre', 'li', 'blockquote', 'tr', 'table', 'td', 'th']);
 const nestedBlockTags = new Set(['ol', 'ul', 'blockquote', 'pre', 'table', 'hr', 'p']);
 
 function editingChildren(node: Element, position: NonNullable<Element['position']>): Element['children'] {

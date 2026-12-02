@@ -11,7 +11,8 @@ import {
   type EditorCommandId, type EditorFormattingActionId, type SourcePatch,
 } from '../core/editor-commands';
 import type { DocumentSnapshot } from '../core/export';
-import { projectSourceOutline } from '../core/source-outline';
+import { projectSourceOutline, type SourceOutlineSection } from '../core/source-outline';
+import { buildSectionReorderPatch, type SectionDropPlacement } from '../core/section-reorder';
 import { parseMarkdownSnapshot } from '../core/markdown-snapshot';
 import { sectionsFromSnapshot } from '../core/sections';
 import { extraLanguagesExtension } from '../core/plugins/builtin';
@@ -21,6 +22,7 @@ import { FormattingToolbar } from '../renderer/source-command-menu';
 import { SourceSurface } from '../renderer/source-surface';
 import type { SourceSurfaceHandle } from '../renderer/source-surface';
 import { useDocument } from './document-session';
+import { DocumentOutline } from './document-outline';
 import { LineEndingDialog } from './line-ending-dialog';
 import { ConfirmationDialog } from './confirmation-dialog';
 import { ScriptCommands, useScriptPlugins, type ScriptRunEntry } from './script-commands';
@@ -31,7 +33,7 @@ import { ReadingSearch, usePreviewJump, useSplitScroll } from './preview-navigat
 import './style.css';
 
 type ViewMode = 'source' | 'split' | 'preview';
-type FormattingSelection = { readonly kind: 'source' } | { readonly kind: 'preview'; readonly blockStart: number } | null;
+type FormattingSelection = 'source' | 'preview' | null;
 const MODES = [
   { value: 'source', label: '源码', icon: 'm6 4-4 4 4 4m4-8 4 4-4 4' },
   { value: 'split', label: '并排', icon: 'M8 3v10M2 3h12v10H2z' },
@@ -72,12 +74,13 @@ function App() {
     readonly command: EditorFormattingActionId;
   }>();
   const previewFormatSequence = useRef(0);
-  const updatePreviewFormattingSelection = useCallback((blockStart: number, selected: boolean) => {
-    setFormattingSelection(current => {
-      if (selected) return { kind: 'preview', blockStart };
-      return current?.kind === 'preview' && current.blockStart === blockStart ? null : current;
-    });
+  const updatePreviewFormattingSelection = useCallback((selected: boolean) => {
+    setFormattingSelection(current => selected ? 'preview' : current === 'preview' ? null : current);
   }, []);
+  function updateSourceFormattingSelection(selected = surface.current?.selection()) {
+    if (!sourcePane.current?.contains(document.activeElement) || !selected) return;
+    setFormattingSelection(selected.start !== selected.end ? 'source' : null);
+  }
   const [settings, setSettings] = useState<{ tab: 'general' | 'plugins' | 'shortcuts'; query?: string } | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [scriptCommand, setScriptCommand] = useState<string | null>(null);
@@ -112,6 +115,15 @@ function App() {
   ], [plugins.markdown]);
   const previewVisible = activeMode !== 'source';
   const previewJump = usePreviewJump(readingPane, view.key, revision, previewVisible);
+  const pendingOutlineJump = useRef<{ documentKey: number; offset: number } | null>(null);
+  const outlineActiveOffset = selection.direction === 'forward' ? selection.end : selection.start;
+  const activeOutlineKey = outline.findLast(heading => heading.sourceOffset <= outlineActiveOffset)?.key;
+
+  useEffect(() => {
+    const target = pendingOutlineJump.current;
+    pendingOutlineJump.current = null;
+    if (target?.documentKey === view.key && activeMode === 'preview') previewJump(target.offset, false);
+  }, [source, view.key, activeMode, previewJump]);
 
   useLayoutEffect(() => {
     const editor = sourcePane.current && EditorView.findFromDOM(sourcePane.current);
@@ -189,6 +201,29 @@ function App() {
     return writable && session.canLeaveInput() && (surface.current?.applyPatch(patch, expectedSource) ?? false);
   }
 
+  function navigateOutline(heading: SourceOutlineSection) {
+    const offset = heading.sourceOffset;
+    if (activeMode !== 'preview') {
+      jump(offset);
+    } else if (session.canLeaveInput()) {
+      surface.current?.select({ start: offset, end: offset, direction: 'none' });
+      previewJump(offset);
+    }
+  }
+
+  function reorderOutline(from: string, to: string, placement: SectionDropPlacement) {
+    if (!writable || focused || !session.canLeaveInput()) return false;
+    const patch = buildSectionReorderPatch(source, Number(from), Number(to), placement);
+    if (!patch?.selection) {
+      session.setNotice('移动会改变当前 Markdown 结构，无法调整这两个章节的顺序。');
+      return false;
+    }
+    if (!patchSource(patch, source)) return false;
+    if (activeMode === 'preview') pendingOutlineJump.current = { documentKey: view.key, offset: patch.selection.start };
+    else surface.current?.select(patch.selection, true);
+    return true;
+  }
+
   function sourceCommand(id: EditorCommandId) {
     if (!session.canLeaveInput() || (!writable && id !== 'edit.copy') || !surface.current) return;
     const original = session.currentSource();
@@ -264,13 +299,13 @@ function App() {
     const command = commands.find(item => item.id === id);
     if (command?.enabled) command.run();
   }
-  const formattingSelectionAvailable = formattingSelection?.kind === 'source'
+  const formattingSelectionAvailable = formattingSelection === 'source'
     ? activeMode !== 'preview' && selection.start !== selection.end
-    : formattingSelection?.kind === 'preview' && activeMode !== 'source';
+    : formattingSelection === 'preview' && activeMode !== 'source';
   const formattingActionsDisabled = !writable || focused || !formattingSelectionAvailable;
   function runFormattingAction(id: EditorFormattingActionId) {
     if (formattingActionsDisabled) return;
-    if (formattingSelection?.kind === 'preview') {
+    if (formattingSelection === 'preview') {
       setPreviewFormatRequest({ sequence: ++previewFormatSequence.current, command: id });
       return;
     }
@@ -311,10 +346,6 @@ function App() {
         start: request.from, end: request.to, expected: request.expected, insert: request.insert, selection: request.selection,
       }, undefined, request.typing) ?? false;
       if (!applied) return null;
-      if (request.revealSource) {
-        setMode('split');
-        requestAnimationFrame(() => surface.current?.focus());
-      }
       return { source: session.currentSource(), revision: session.currentRevision() };
     },
     onOpenSource: request => {
@@ -380,22 +411,11 @@ function App() {
         </div>}
       </header>
       {formattingToolbar.length > 0 && <FormattingToolbar formattingToolbar={formattingToolbar}
-        disabled={formattingActionsDisabled} preserveSelection={formattingSelection?.kind === 'preview'}
+        disabled={formattingActionsDisabled} preserveSelection={formattingSelection === 'preview'}
         onCommand={runFormattingAction} />}
       <main className="shell" data-expanded={outlineOpen} data-presentation={focused}>
-        <aside id="document-outline" className="outline" aria-labelledby="outline-title" hidden={!outlineOpen}>
-          <h2 id="outline-title" className="outline-title">文档目录</h2>
-          <div className="outline-scroll">
-            {outline.length ? <ul>{outline.map(heading => <li key={heading.key}>
-              <button type="button" title={heading.title}
-                style={{ paddingInlineStart: 8 + Math.min(heading.depth - 1, 5) * 8 }}
-                onClick={() => {
-                  if (activeMode !== 'preview') jump(heading.sourceOffset);
-                  else if (session.canLeaveInput()) previewJump(heading.sourceOffset);
-                }}>{heading.title}</button>
-            </li>)}</ul> : <p>文档暂无标题</p>}
-          </div>
-        </aside>
+        <DocumentOutline key={view.key} open={outlineOpen} sections={outline} activeKey={activeOutlineKey}
+          reorderEnabled={writable && !focused} onNavigate={navigateOutline} onReorder={reorderOutline} />
         {desktop && <WorkspacePanel open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} session={session}
           onJumpToPosition={offset => jump(offset)} />}
         <section className="document">
@@ -423,16 +443,17 @@ function App() {
             onReplaceAll={(value, expected) => patchSource({ start: 0, end: expected.length, expected, insert: value }, expected)}
             readOnly={!writable} onClose={() => setSearchMode(null)} onModeChange={setSearchMode} />}
           <div className="workspace" data-mode={activeMode}>
-            <section className="pane source-pane" aria-label="源码编辑" hidden={activeMode === 'preview'} ref={sourcePane}>
+            <section className="pane source-pane" aria-label="源码编辑" hidden={activeMode === 'preview'} ref={sourcePane}
+              onFocus={() => updateSourceFormattingSelection()}>
               <SourceSurface ref={surface} documentKey={String(view.key)} documentName={view.name}
                 value={source} readOnly={mixed || pending} softWrap onChange={(value, next) => {
                   session.edit(value, next);
-                  setFormattingSelection(next.start !== next.end ? { kind: 'source' } : null);
+                  updateSourceFormattingSelection(next);
                 }}
                 additionalFenceLanguages={fenceLanguages}
                 onSelect={next => {
                   session.setSelection(next);
-                  setFormattingSelection(next.start !== next.end ? { kind: 'source' } : null);
+                  updateSourceFormattingSelection(next);
                 }} onKeyDown={event => {
                   if (event.key === 'Escape' && searchMode) setSearchMode(null);
                 }} onCommand={runCommand} shortcuts={shortcuts.overrides} />

@@ -25,6 +25,8 @@ import './draft-settings.css';
 
 const STORE_KEY = 'extendown.extensions.v1';
 const FORMATS = ['html', 'pdf', 'png', 'jpg'] as const;
+const DOCUMENT_FONT_SIZES = [80, 90, 100, 110, 120, 130, 140, 150, 160] as const;
+type DocumentFontSize = (typeof DOCUMENT_FONT_SIZES)[number];
 const COMPONENTS = OFFICIAL_COMPONENTS.map(item => item.id);
 type Component = ComponentId;
 const FULL_COMPONENTS = new Set<Component>(COMPONENTS);
@@ -78,14 +80,19 @@ interface Preferences {
   presentation: boolean;
   formats: ExportFormat[];
   theme: string;
+  documentFontSize: DocumentFontSize;
   packages: ThemePackage[];
   disabledThemes: string[];
 }
 
 const DEFAULTS: Preferences = {
   languages: true, rawHtml: false, presentation: true,
-  formats: [...FORMATS], theme: 'core.light', packages: [], disabledThemes: [],
+  formats: [...FORMATS], theme: 'core.light', documentFontSize: 100, packages: [], disabledThemes: [],
 };
+
+function documentFontSize(value: unknown): DocumentFontSize {
+  return DOCUMENT_FONT_SIZES.find(size => size === value) ?? DEFAULTS.documentFontSize;
+}
 
 function readPreferences(): Preferences {
   try {
@@ -103,6 +110,7 @@ function readPreferences(): Preferences {
       presentation: stored.presentation !== false,
       formats: Array.isArray(stored.formats) ? FORMATS.filter(format => stored.formats?.includes(format)) : [...FORMATS],
       theme: typeof stored.theme === 'string' ? stored.theme : DEFAULTS.theme,
+      documentFontSize: documentFontSize(stored.documentFontSize),
       packages,
       disabledThemes: Array.isArray(stored.disabledThemes) ? stored.disabledThemes.filter(value => typeof value === 'string') : [],
     };
@@ -218,7 +226,10 @@ export function useExtensions() {
     };
   }, [registry]);
   const selectedTheme = preferences.theme === DARK_THEME.id ? DARK_THEME : themes.find(theme => theme.id === preferences.theme);
-  const style = selectedTheme ? themeStyle(selectedTheme.tokens) : undefined;
+  const style = {
+    ...(selectedTheme && themeStyle(selectedTheme.tokens)),
+    '--document-font-scale': preferences.documentFontSize / 100,
+  };
 
   function install(item: ThemePackage) {
     if (!item.manifest.id.startsWith('org.') && !item.manifest.id.includes('.')) throw new Error('插件 ID 必须使用命名空间。');
@@ -593,6 +604,12 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
         }}>
           <option value="core.light">浅色</option>
           {[DARK_THEME, ...plugins.themes].map(theme => <option key={theme.id} value={theme.id}>{theme.name}</option>)}
+        </select></label>
+        <label className="setting-field">文档字号<select value={plugins.preferences.documentFontSize} onChange={event => {
+          const size = documentFontSize(Number(event.target.value));
+          plugins.update(state => ({ ...state, documentFontSize: size }));
+        }}>
+          {DOCUMENT_FONT_SIZES.map(size => <option key={size} value={size}>{size}%</option>)}
         </select></label>
       </section>
       <section className="settings-section">

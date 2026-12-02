@@ -45,7 +45,7 @@ export function usePreviewJump(reading: RefObject<HTMLDivElement | null>, docume
     pending.current?.disconnect();
     pending.current = null;
   }, [documentKey, revision, enabled]);
-  return useCallback((offset: number) => {
+  return useCallback((offset: number, focus = true) => {
     pending.current?.disconnect();
     pending.current = null;
     const container = reading.current;
@@ -54,7 +54,7 @@ export function usePreviewJump(reading: RefObject<HTMLDivElement | null>, docume
       const target = container.querySelector<HTMLElement>(`[data-preview-anchor="${offset}"]`);
       if (!target) return false;
       container.scrollTop = previewTop(container, target) - 16;
-      target.focus({ preventScroll: true });
+      if (focus) target.focus({ preventScroll: true });
       return true;
     };
     if (reveal()) return;

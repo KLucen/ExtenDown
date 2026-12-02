@@ -7,7 +7,7 @@ import { parseMarkdownSnapshot } from '../core/markdown-snapshot.ts';
 import { MAX_MERMAID_DIAGRAMS, mermaidSource } from '../core/plugins/mermaid.ts';
 import { READING_EXTENSION_CSS, type ReadingOptions } from '../core/plugins/reading-extensions.ts';
 import {
-  buildPreviewFormatPatch, buildPreviewParagraphSplitPatch, buildPreviewTextPatch, collectPreviewEdits, PREVIEW_FORMAT_COMMANDS, type EditablePreviewTable,
+  buildPreviewParagraphSplitPatch, buildPreviewTextPatch, collectPreviewEdits, PREVIEW_FORMAT_COMMANDS, type EditablePreviewTable,
   type PreviewFormatCommand,
   type PreviewSourcePatch, type PreviewSourceSpan,
 } from '../core/preview-edit.ts';
@@ -15,8 +15,13 @@ import { buildPreviewCellPatch, collectPreviewTableCells, type EditablePreviewCe
 import { buildPreviewLeafPatch, type EditablePreviewLeaf } from '../core/preview-inline-leaf.ts';
 import type { PreviewInlineText } from '../core/preview-inline-text.ts';
 import {
-  EDITOR_COMMANDS, commandShortcut, shortcutForKey, type EditorSelection, type ShortcutOverrides,
+  EDITOR_COMMANDS, commandShortcut, shortcutForKey,
+  type EditorCommandId, type EditorSelection, type ShortcutOverrides, type SourcePatch,
 } from '../core/editor-commands.ts';
+import { buildPreviewBlockCommandPatch } from '../core/preview-block-commands.ts';
+import { buildMappedPreviewFormatPatch, buildPreviewReplacementPatch, mapPreviewTextSelection } from '../core/preview-selection.ts';
+import { PreviewLinkDialog, readPreviewSelection, type PreviewTextSelection } from './preview-selection-actions';
+import { SelectionCommandMenu } from './source-command-menu';
 import { ReaderEditableBlock, readerCaretOffset } from './reader-editable-block';
 import { ReaderMarkdown } from './reader-markdown';
 import { PreviewTableEditor } from './preview-table-editor';
@@ -39,7 +44,6 @@ interface PreviewVersion {
 export type PreviewSourceRange = PreviewVersion & PreviewSourceSpan;
 interface PreviewPatch extends PreviewSourcePatch {
   readonly selection?: EditorSelection;
-  readonly revealSource?: boolean;
   readonly typing?: boolean;
 }
 export type PreviewRangeEdit = PreviewVersion & PreviewPatch;
@@ -57,7 +61,7 @@ export interface PreviewEditing extends PreviewVersion {
   readonly onOpenSource: (range: PreviewSourceRange) => boolean;
   readonly shortcuts?: ShortcutOverrides;
   readonly formatRequest?: { readonly sequence: number; readonly command: PreviewFormatCommand };
-  readonly onFormatSelectionChange: (blockStart: number, selected: boolean) => void;
+  readonly onFormatSelectionChange: (selected: boolean) => void;
   readonly onActivityChange: (kind: PreviewActivity, active: boolean) => void;
 }
 
@@ -107,12 +111,7 @@ interface PreviewEditControls {
   readonly revision: number;
   readonly ready: boolean;
   readonly activeText: ActiveText | null;
-  readonly formatRequest?: { readonly sequence: number; readonly command: PreviewFormatCommand };
-  readonly onFormatSelectionChange: (blockStart: number, selected: boolean) => void;
-  readonly canFormat: () => boolean;
   readonly focusBlock: (offset: number) => void;
-  readonly math: boolean;
-  readonly shortcuts?: ShortcutOverrides;
   readonly startText: (offset: number) => void;
   readonly finishText: (offset: number) => void;
   readonly commitText: (offset: number, next: string, inline?: PreviewInlineText, live?: boolean) => boolean;
@@ -131,6 +130,19 @@ interface PreviewBlockMenuRequest {
   readonly span: PreviewSourceSpan;
   readonly sourceLabel: string;
   readonly table?: EditablePreviewTable;
+}
+
+interface PreviewCommandTarget {
+  readonly version: PreviewVersion;
+  readonly source: string;
+  readonly selected: Omit<PreviewTextSelection, 'range' | 'anchor' | 'editElement'>;
+  readonly mapped: ReturnType<typeof mapPreviewTextSelection>;
+}
+
+interface PreviewSelectionMenuRequest extends PreviewCommandTarget {
+  readonly x: number;
+  readonly y: number;
+  readonly returnFocus: HTMLElement;
 }
 
 const PreviewEditContext = createContext<PreviewEditControls | null>(null);
@@ -192,54 +204,10 @@ function PreviewText({ as, offset, text, splittable = false, children, ...props 
 }) {
   const controls = useContext(PreviewEditContext);
   const active = Boolean(controls?.activeText && controls.activeText.offset === offset);
-  useEffect(() => {
-    if (!active || offset === undefined) {
-      if (offset !== undefined) controls?.onFormatSelectionChange(offset, false);
-      return;
-    }
-    const update = () => {
-      const selected = activePreviewSelection(offset);
-      const rect = selected && !selected.range.collapsed ? selected.range.getBoundingClientRect() : null;
-      controls?.onFormatSelectionChange(offset, Boolean(rect?.width));
-    };
-    update();
-    document.addEventListener('selectionchange', update);
-    window.addEventListener('scroll', update, true);
-    window.addEventListener('resize', update);
-    return () => {
-      document.removeEventListener('selectionchange', update);
-      window.removeEventListener('scroll', update, true);
-      window.removeEventListener('resize', update);
-      if (offset !== undefined) controls?.onFormatSelectionChange(offset, false);
-    };
-  }, [active, controls?.onFormatSelectionChange, offset]);
   const available = controls && offset !== undefined && text !== undefined;
-  const runFormat = (command: PreviewFormatCommand) => {
-    const current = controls?.activeText;
-    const selected = offset === undefined ? null : activePreviewSelection(offset);
-    if (!controls || offset === undefined || !current || !selected || !controls.canFormat()) return;
-    const patch = buildPreviewFormatPatch(current.accepted.source, offset, current.accepted.text,
-      selected.text, selected.selection, command, controls.math);
-    if (patch && controls.apply({ ...patch, revealSource: command === 'format.link' }, {
-      documentKey: current.documentKey, revision: current.accepted.revision,
-    })) {
-      controls.setDraft(false);
-      controls.finishText(offset);
-      if (command !== 'format.link') controls.focusBlock(offset);
-    } else {
-      controls.report(offset, '当前选区无法应用此格式，请在源码中继续。');
-    }
-  };
-  const request = controls?.formatRequest;
-  const handledRequest = useRef(0);
-  useEffect(() => {
-    if (!active || offset === undefined || !request || request.sequence <= handledRequest.current) return;
-    handledRequest.current = request.sequence;
-    runFormat(request.command);
-  }, [active, offset, request?.sequence]);
   if (!available) {
     const Tag = as;
-    return <Tag {...props}>{children}</Tag>;
+    return <Tag {...props} tabIndex={offset === undefined ? props.tabIndex : -1}>{children}</Tag>;
   }
   return <><ReaderEditableBlock as={as} blockStart={offset} documentKey={controls.documentKey}
     enabled={active} initialCaret={active ? controls.activeText?.initialCaret : undefined}
@@ -250,18 +218,7 @@ function PreviewText({ as, offset, text, splittable = false, children, ...props 
     onSplit={splittable ? (next, selection, inline) => controls.splitText(offset, next, selection, inline) : undefined}
     onRestricted={controls.report} onFinish={() => controls.finishText(offset)}
     onCancel={() => controls.focusBlock(offset)}
-    onStart={controls.ready || active ? () => controls.startText(offset) : undefined}
-    onFormatKey={event => {
-      const mac = /Macintosh|Mac OS X/u.test(navigator.userAgent);
-      const shortcut = shortcutForKey(event, mac);
-      if (!shortcut) return false;
-      const command = PREVIEW_FORMAT_COMMANDS.find(id =>
-        commandShortcut(EDITOR_COMMANDS[id], controls.shortcuts ?? {}, mac) === shortcut,
-      );
-      if (!command) return false;
-      runFormat(command);
-      return true;
-    }}>
+    onStart={controls.ready || active ? () => controls.startText(offset) : undefined}>
     {children}
   </ReaderEditableBlock>
   </>;
@@ -339,24 +296,6 @@ function PreviewBlockMenu({ request, onClose, onOpenSource, onOpenTable }: {
   </div>;
 }
 
-function activePreviewSelection(offset: number | undefined) {
-  const element = document.activeElement;
-  const browserSelection = window.getSelection();
-  if (!(element instanceof HTMLElement) || element.dataset.readerEditable !== 'true' ||
-      element.dataset.sourceBlockStart !== String(offset) || browserSelection?.rangeCount !== 1) return null;
-  const range = browserSelection.getRangeAt(0);
-  if (!element.contains(range.startContainer) || !element.contains(range.endContainer)) return null;
-  const prefix = range.cloneRange();
-  prefix.selectNodeContents(element);
-  prefix.setEnd(range.startContainer, range.startOffset);
-  const start = prefix.toString().length;
-  prefix.setEnd(range.endContainer, range.endOffset);
-  const end = prefix.toString().length;
-  const backward = browserSelection.anchorNode === range.endContainer && browserSelection.anchorOffset === range.endOffset;
-  const selection: EditorSelection = { start, end, direction: range.collapsed ? 'none' : backward ? 'backward' : 'forward' };
-  return { text: element.textContent ?? '', range, selection };
-}
-
 function exactPreviewText(node: Element | undefined, expected: string | undefined): string | undefined {
   if (expected === undefined || !node) return undefined;
   const read = (child: Element['children'][number]): string | undefined => {
@@ -432,6 +371,8 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
   const [activeCell, setActiveCell] = useState<ActiveCell>();
   const [feedback, setFeedback] = useState<{ reason: string; draft?: string }>();
   const [blockMenu, setBlockMenu] = useState<PreviewBlockMenuRequest>();
+  const [selectionMenu, setSelectionMenu] = useState<PreviewSelectionMenuRequest>();
+  const [linkTarget, setLinkTarget] = useState<PreviewCommandTarget>();
   const closeBlockMenu = useCallback(() => setBlockMenu(undefined), []);
   const authority = useRef(editing);
   authority.current = editing;
@@ -465,6 +406,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
   const frontmatter = projection.snapshot.root.children.find(node => node.type === 'yaml');
   const previewId = useId();
   const article = useRef<HTMLElement>(null);
+  const handledFormatRequest = useRef(0);
   const restoreFocus = useRef<number | undefined>(undefined);
   const textPress = useRef<PreviewTextPress | null>(null);
   const splitTarget = useRef<{ documentKey: string; source: string; offset: number } | null>(null);
@@ -473,9 +415,27 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     if (activeText || restoreFocus.current === undefined) return;
     const offset = restoreFocus.current;
     restoreFocus.current = undefined;
-    article.current?.querySelector<HTMLElement>(`[data-source-block-start="${offset}"]`)?.focus({ preventScroll: true });
+    const anchor = offset + Number(source.startsWith('\uFEFF'));
+    const element = article.current?.querySelector<HTMLElement>(`[data-source-block-start="${offset}"]`) ??
+      article.current?.querySelector<HTMLElement>(`[data-preview-anchor="${anchor}"][tabindex]`);
+    element?.focus({ preventScroll: true });
   });
   const diagrams = useMemo(() => previewDiagrams(projection.renderTree), [projection]);
+
+  useEffect(() => {
+    const change = editing?.onFormatSelectionChange;
+    if (!change || !editable) return;
+    function update() {
+      const selected = readPreviewSelection(article.current);
+      change?.(selected?.blockStart !== undefined && selected.selection.end > selected.selection.start);
+    }
+    update();
+    document.addEventListener('selectionchange', update);
+    return () => {
+      document.removeEventListener('selectionchange', update);
+      change(false);
+    };
+  }, [editable, editing?.onFormatSelectionChange]);
   const setActivity = useCallback((kind: PreviewActivity, active: boolean) => {
     if (activity.current.has(kind) === active) return;
     if (active) activity.current.add(kind);
@@ -520,6 +480,126 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     return activeEdit.accepted.source.length - activeEdit.source.length;
   };
   const ready = Boolean(editing?.writable && editing.current && !activeText && !activeTable && !activeCell);
+  const canEditSelection = () => Boolean(authority.current?.writable && authority.current.current && !activeTable &&
+    !activity.current.has('composing') && !activity.current.has('committing') && !activity.current.has('draft'));
+  const selectionTarget = (selected: PreviewTextSelection): PreviewCommandTarget | undefined => {
+    if (!editing?.current) return;
+    const accepted = activeEdit?.accepted;
+    const blockStart = selected.blockStart;
+    const activeElement = selected.editElement;
+    const activeSelection = activeElement?.contains(selected.range.endContainer) &&
+      (activeText?.offset === Number(activeElement.dataset.sourceBlockStart) ||
+        activeCell?.cell.offset === Number(activeElement.dataset.sourceBlockStart));
+    const displayedSource = activeSelection && accepted ? accepted.source : activeSource;
+    const version = { documentKey: editing.documentKey, revision: activeSelection && accepted ? accepted.revision : editing.revision };
+    const mapped = blockStart !== undefined && displayedSource === source
+      ? mapPreviewTextSelection(parseMarkdownSnapshot(displayedSource),
+        blockStart - Number(displayedSource.startsWith('\uFEFF')), selected.text, selected.selection)
+      : undefined;
+    return { source: displayedSource, version, mapped,
+      selected: { blockStart, text: selected.text, quote: selected.quote, selection: selected.selection } };
+  };
+  const targetCurrent = (target: PreviewCommandTarget) => {
+    const current = authority.current;
+    return current?.documentKey === target.version.documentKey && current.revision === target.version.revision;
+  };
+  const applySelectionPatch = (patch: SourcePatch, target: PreviewCommandTarget) => {
+    if (!targetCurrent(target) || !canEditSelection()) return false;
+    const { start, end, expected, insert, selection } = patch;
+    const updated = applyPatch({ from: start, to: end, expected, insert, selection }, target.version, target.source);
+    if (!updated) return false;
+    window.getSelection()?.removeAllRanges();
+    setDraft(false);
+    setFeedback(undefined);
+    if (activeText) setActiveText(null);
+    if (activeCell) setActiveCell(undefined);
+    if (target.selected.blockStart !== undefined) restoreFocus.current = target.selected.blockStart - Number(target.source.startsWith('\uFEFF'));
+    return true;
+  };
+  const formatSelection = (command: PreviewFormatCommand, target: PreviewCommandTarget, destination?: string) => {
+    const { selected, source: selectedSource } = target;
+    if (!targetCurrent(target) || !canEditSelection() || selected.blockStart === undefined) return false;
+    const snapshot = parseMarkdownSnapshot(selectedSource);
+    const blockStart = selected.blockStart - snapshot.bomOffset;
+    const patch = buildMappedPreviewFormatPatch(snapshot, blockStart, selected.text, selected.selection, command, destination);
+    return Boolean(patch && applySelectionPatch(patch, target));
+  };
+  const formatFromSelection = (command: PreviewFormatCommand, target: PreviewCommandTarget | undefined) => {
+    if (!target) return;
+    if (!canEditSelection()) {
+      report(target.selected.blockStart ?? 0, '请先完成当前输入，再应用格式。');
+      return;
+    }
+    if (command === 'format.link' && target.mapped?.inline) setLinkTarget(target);
+    else if (!formatSelection(command, target)) {
+      report(target.selected.blockStart ?? 0, '当前选区无法安全应用此格式，请缩小选区或在源码中编辑。');
+    }
+  };
+  const formatRequest = editing?.formatRequest;
+  useEffect(() => {
+    if (!formatRequest || formatRequest.sequence <= handledFormatRequest.current) return;
+    handledFormatRequest.current = formatRequest.sequence;
+    const selected = readPreviewSelection(article.current);
+    if (selected) formatFromSelection(formatRequest.command, selectionTarget(selected));
+  }, [formatRequest]);
+
+  const closeSelectionMenu = useCallback((restore: boolean) => {
+    setSelectionMenu(undefined);
+    if (!restore || !selectionMenu?.returnFocus.isConnected) return;
+    selectionMenu.returnFocus.focus({ preventScroll: true });
+  }, [selectionMenu]);
+  const openSelectionMenu = (clicked: EventTarget, position?: { x: number; y: number }) => {
+    const selected = readPreviewSelection(article.current);
+    if (!selected?.quote || !(clicked instanceof Node) ||
+      (position && !selected.range.intersectsNode(clicked))) return false;
+    const target = selectionTarget(selected);
+    if (!target) return false;
+    const bounds = selected.range.getBoundingClientRect();
+    setBlockMenu(undefined);
+    setSelectionMenu({ ...target, x: position?.x ?? bounds.left, y: position?.y ?? bounds.bottom,
+      returnFocus: clicked instanceof HTMLElement && clicked.tabIndex >= 0 ? clicked : selected.anchor });
+    return true;
+  };
+  const commandEnabled = (id: EditorCommandId, target: PreviewCommandTarget) => {
+    if (id === 'edit.copy') return Boolean(target.selected.quote);
+    if (!canEditSelection() || !target.mapped || !targetCurrent(target)) return false;
+    if (id === 'edit.cut' || id === 'edit.paste') return Boolean(target.mapped.replace);
+    if (id === 'format.inline-code' && !target.mapped.inline && target.selected.blockStart !== undefined) {
+      const snapshot = parseMarkdownSnapshot(target.source);
+      return Boolean(buildMappedPreviewFormatPatch(snapshot, target.selected.blockStart - snapshot.bomOffset,
+        target.selected.text, target.selected.selection, id));
+    }
+    if (id.startsWith('format.')) return Boolean(target.mapped.inline);
+    if (id.startsWith('paragraph.')) return target.mapped.topLevel && target.mapped.kind === 'paragraph';
+    if (id === 'insert.math' || id === 'insert.code') {
+      return Boolean(target.mapped.replace && (id === 'insert.math' || target.mapped.kind === 'paragraph' && target.mapped.topLevel));
+    }
+    return id.startsWith('insert.');
+  };
+  const runSelectionCommand = async (id: EditorCommandId, target: PreviewCommandTarget) => {
+    if (!commandEnabled(id, target)) return;
+    const { selected, mapped, source: selectedSource } = target;
+    if (id === 'edit.copy' || id === 'edit.cut' || id === 'edit.paste') {
+      try {
+        if (id === 'edit.copy') { await navigator.clipboard.writeText(selected.quote); return; }
+        const input = id === 'edit.paste' ? await navigator.clipboard.readText() : '';
+        if (id === 'edit.paste' && !input) return;
+        if (!targetCurrent(target) || !canEditSelection() || selected.blockStart === undefined) return;
+        const snapshot = parseMarkdownSnapshot(selectedSource);
+        const patch = buildPreviewReplacementPatch(snapshot, selected.blockStart - snapshot.bomOffset, selected.text, selected.selection, input);
+        if (patch && id === 'edit.cut') await navigator.clipboard.writeText(selected.quote);
+        if (!patch || !applySelectionPatch(patch, target)) {
+          report(selected.blockStart, '当前选区无法安全替换，请在源码中继续。', input || undefined);
+        }
+      } catch { report(selected.blockStart ?? 0, '无法访问剪贴板。'); }
+      return;
+    }
+    const format = PREVIEW_FORMAT_COMMANDS.find(command => command === id);
+    if (format) { formatFromSelection(format, target); return; }
+    if (!mapped) return;
+    const patch = buildPreviewBlockCommandPatch(parseMarkdownSnapshot(selectedSource), id, mapped);
+    if (!patch || !applySelectionPatch(patch, target)) report(selected.blockStart ?? 0, '当前选区无法安全应用此操作。');
+  };
   const currentBlockMenu = blockMenu && ready && blockMenu.version.documentKey === editing?.documentKey &&
     blockMenu.version.revision === editing?.revision ? blockMenu : undefined;
   const openBlockMenu = (target: EventTarget, position?: { x: number; y: number }) => {
@@ -534,6 +614,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     if (!span) return false;
     const bounds = anchor.getBoundingClientRect();
     const focusTarget = target.closest<HTMLElement | MathMLElement>('[tabindex]');
+    setSelectionMenu(undefined);
     setBlockMenu({
       version: { documentKey: editing.documentKey, revision: editing.revision },
       returnFocus: focusTarget && anchor.contains(focusTarget) ? focusTarget : anchor,
@@ -592,10 +673,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
   };
   useLayoutEffect(startPressedText);
   const controls: PreviewEditControls | null = editing?.writable ? {
-    documentKey: editing.documentKey, revision: editing.revision, ready, activeText, math, shortcuts: editing.shortcuts,
-    formatRequest: editing.formatRequest,
-    onFormatSelectionChange: editing.onFormatSelectionChange,
-    canFormat: () => !activity.current.has('composing') && !activity.current.has('committing'),
+    documentKey: editing.documentKey, revision: editing.revision, ready, activeText,
     focusBlock: offset => { restoreFocus.current = offset; },
     startText,
     finishText: offset => {
@@ -769,16 +847,27 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     <style>{READING_EXTENSION_CSS}</style>
     <article className="markdown-body" aria-label="Markdown 阅读预览" ref={article}
       onContextMenu={event => {
-        if (!event.defaultPrevented && openBlockMenu(event.target, { x: event.clientX, y: event.clientY })) {
+        const position = { x: event.clientX, y: event.clientY };
+        if (!event.defaultPrevented && (openSelectionMenu(event.target, position) || openBlockMenu(event.target, position))) {
           event.preventDefault();
         }
       }}
       onKeyDown={event => {
+        if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         const contextKey = event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10');
-        if (!event.defaultPrevented && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 &&
-          contextKey && openBlockMenu(event.target)) {
+        if (contextKey && (openSelectionMenu(event.target) || openBlockMenu(event.target))) {
           event.preventDefault();
           event.stopPropagation();
+          return;
+        }
+        const selected = readPreviewSelection(article.current);
+        if (!selected || !canEditSelection()) return;
+        const mac = /Macintosh|Mac OS X/u.test(navigator.userAgent);
+        const shortcut = shortcutForKey(event, mac);
+        const command = shortcut && PREVIEW_FORMAT_COMMANDS.find(id => commandShortcut(EDITOR_COMMANDS[id], editing?.shortcuts ?? {}, mac) === shortcut);
+        if (command) {
+          event.preventDefault();
+          formatFromSelection(command, selectionTarget(selected));
         }
       }}
       onPointerDownCapture={event => {
@@ -850,6 +939,14 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
         </PreviewCellContext.Provider>
       </PreviewEditContext.Provider>
     </article>
+    {selectionMenu && targetCurrent(selectionMenu) && <SelectionCommandMenu position={selectionMenu}
+      label="预览文字操作" shortcuts={editing?.shortcuts ?? {}} onClose={closeSelectionMenu}
+      isEnabled={id => commandEnabled(id, selectionMenu)} onCommand={id => void runSelectionCommand(id, selectionMenu)}
+      extraActions={selectionMenu.mapped && [{ label: '定位到源码', run: () => {
+        const range = selectionMenu.mapped?.inline ?? selectionMenu.mapped?.block;
+        if (range) editing?.onOpenSource({ ...selectionMenu.version, from: range.start, to: range.end,
+          expected: selectionMenu.source.slice(range.start, range.end) });
+      } }]} />}
     {currentBlockMenu && <PreviewBlockMenu request={currentBlockMenu} onClose={closeBlockMenu}
       onOpenSource={() => {
         if (!editing?.onOpenSource({ ...currentBlockMenu.span, ...currentBlockMenu.version })) {
@@ -863,5 +960,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     {activeTable && <PreviewTableEditor table={activeTable.table} onApply={patch => apply(patch, activeTable.version)}
       onClose={() => setActiveTable(undefined)} onDraftChange={setDraft}
       onCompositionChange={active => setActivity('composing', active)} />}
+    {linkTarget && <PreviewLinkDialog onClose={() => setLinkTarget(undefined)}
+      onApply={destination => formatSelection('format.link', linkTarget, destination)} />}
   </>;
 }

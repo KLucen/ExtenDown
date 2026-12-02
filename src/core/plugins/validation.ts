@@ -1,4 +1,4 @@
-import type { PluginKind, PluginManifest, PluginPermission, ThemeContribution, ThemeTokens } from './contracts.ts';
+import { PLUGIN_API_VERSION, type PluginKind, type PluginManifest, type PluginPermission, type ThemeContribution, type ThemeTokens } from './contracts.ts';
 import { EDITOR_FORMATTING_ACTIONS } from '../editor-commands.ts';
 
 const ID_PATTERN = /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/u;
@@ -56,6 +56,11 @@ export function satisfiesPluginVersion(version: string, range: string): boolean 
   if (major !== baseMajor || (major === 0 && minor !== baseMinor)) return false;
   if (major === 0 && minor === 0) return patch === basePatch;
   return minor > baseMinor || (minor === baseMinor && patch >= basePatch);
+}
+
+export function supportsPluginHostApi(range: string): boolean {
+  // The current host implements these earlier contracts alongside the new capability.
+  return [PLUGIN_API_VERSION, '1.1.0', '1.0.0'].some(version => satisfiesPluginVersion(version, range));
 }
 
 export function validatePluginManifest(value: unknown): PluginManifest {

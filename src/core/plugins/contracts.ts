@@ -1,7 +1,7 @@
 import type { ExportFormat } from '../export/contracts.ts';
 import type { EditorFormattingActionId } from '../editor-commands.ts';
 
-export const PLUGIN_API_VERSION = '1.1.0' as const;
+export const PLUGIN_API_VERSION = '1.2.0' as const;
 
 export type PluginKind = 'theme' | 'markdown' | 'render-mode' | 'importer' | 'exporter' | 'command';
 export type PluginPermission = 'document.read' | 'document.transform' | 'export.create' | 'network.fetch';

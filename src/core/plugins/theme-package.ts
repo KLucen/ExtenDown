@@ -1,12 +1,15 @@
-import { PLUGIN_API_VERSION, type PluginManifest, type PluginModule, type ThemeContribution, type ThemeTokens } from './contracts.ts';
+import type { PluginManifest, PluginModule, ThemeContribution, ThemeTokens } from './contracts.ts';
 import { MAX_PLUGIN_PACKAGE_BYTES, readPluginArchive } from './plugin-archive.ts';
-import { PluginValidationError, satisfiesPluginVersion, validatePluginManifest, validateThemeContribution } from './validation.ts';
+import { MASCOT_HOST_API, validateMascotAtlas, validateThemeMascot, type ThemeMascot } from './mascot-package.ts';
+import { PluginValidationError, satisfiesPluginVersion, supportsPluginHostApi, validatePluginManifest, validateThemeContribution } from './validation.ts';
 
 export const MAX_THEME_PACKAGE_BYTES = MAX_PLUGIN_PACKAGE_BYTES;
 
 export interface ThemePlugin {
   readonly manifest: PluginManifest;
   readonly theme: ThemeContribution;
+  readonly mascot?: ThemeMascot;
+  readonly mascotAtlas?: Uint8Array<ArrayBuffer>;
 }
 
 export const lightTheme: ThemeTokens = {
@@ -19,7 +22,7 @@ export function validateThemePlugin(value: unknown): ThemePlugin {
     throw new PluginValidationError('主题包需要 manifest.json 和 theme.json。');
   }
   const manifest = validatePluginManifest(value.manifest);
-  if (!satisfiesPluginVersion(PLUGIN_API_VERSION, manifest.hostApi)) {
+  if (!supportsPluginHostApi(manifest.hostApi)) {
     throw new PluginValidationError('主题包要求的插件 API 与当前应用不兼容。');
   }
   if (
@@ -46,9 +49,17 @@ export function validateThemePlugin(value: unknown): ThemePlugin {
   const theme = validateThemeContribution({
     id: manifest.id, name: manifest.name, tokens: { ...lightTheme, ...data.tokens },
   });
+  const mascot = 'mascot' in value && value.mascot !== undefined ? validateThemeMascot(value.mascot) : undefined;
+  const atlas = 'mascotAtlas' in value ? value.mascotAtlas : undefined;
+  if (mascot && !satisfiesPluginVersion(manifest.hostApi.replace(/^\^/u, ''), `^${MASCOT_HOST_API}`)) {
+    throw new PluginValidationError(`角色主题须声明宿主 API ${MASCOT_HOST_API} 或更新版本。`);
+  }
+  if (atlas !== undefined && !mascot) throw new PluginValidationError('角色图集缺少对应模型。');
   return {
     manifest: { ...manifest, contributes: [manifest.id] },
     theme,
+    ...(mascot ? { mascot } : {}),
+    ...(mascot && atlas !== undefined ? { mascotAtlas: validateMascotAtlas(atlas, mascot) } : {}),
   };
 }
 

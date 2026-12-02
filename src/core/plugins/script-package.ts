@@ -1,6 +1,6 @@
-import { PLUGIN_API_VERSION, type PluginManifest } from './contracts.ts';
+import type { PluginManifest } from './contracts.ts';
 import { MAX_PLUGIN_SOURCE_BYTES, readPluginArchive } from './plugin-archive.ts';
-import { PluginValidationError, satisfiesPluginVersion, validatePluginManifest } from './validation.ts';
+import { PluginValidationError, supportsPluginHostApi, validatePluginManifest } from './validation.ts';
 
 export interface ScriptPlugin {
   readonly manifest: PluginManifest;
@@ -14,7 +14,7 @@ export function validateScriptPlugin(value: unknown): ScriptPlugin {
     throw new PluginValidationError('命令插件需要 manifest.json 和 plugin.js。');
   }
   const manifest = validatePluginManifest(value.manifest);
-  if (!satisfiesPluginVersion(PLUGIN_API_VERSION, manifest.hostApi)) {
+  if (!supportsPluginHostApi(manifest.hostApi)) {
     throw new PluginValidationError('命令插件要求的宿主 API 与当前应用不兼容。');
   }
   if (manifest.kind !== 'command' || manifest.entry !== 'plugin.js' || Object.keys(manifest.dependencies).length > 0) {

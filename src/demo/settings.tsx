@@ -10,6 +10,8 @@ import { loadAdditionalLanguages } from '../core/plugins/reading-extensions';
 import type { ExportFormat } from '../core/export';
 import { errorMessage, type RecoveryDraft } from './document-session';
 import { MAX_PLUGIN_PACKAGE_BYTES, readPluginPackage } from '../core/plugins/plugin-package.ts';
+import { deleteMascotAtlas, getMascotAtlas, putMascotAtlas } from '../core/plugins/mascot-store.ts';
+import type { ThemeCompanionMode } from './theme-companion';
 import {
   getScriptPlugin, installScriptPlugin, rollbackScriptPlugin, setScriptPluginEnabled, uninstallScriptPlugin,
   type ScriptPluginRecord,
@@ -73,6 +75,11 @@ const DARK_THEME: ThemeContribution = {
   },
 };
 type ThemePackage = ThemePlugin;
+const COMPANION_MODES = { dynamic: '动态', static: '静态', off: '关闭' } as const;
+
+function companionMode(value: unknown): ThemeCompanionMode {
+  return value === 'static' || value === 'off' ? value : 'dynamic';
+}
 
 interface Preferences {
   languages: boolean;
@@ -80,6 +87,7 @@ interface Preferences {
   presentation: boolean;
   formats: ExportFormat[];
   theme: string;
+  companionMode: ThemeCompanionMode;
   documentFontSize: DocumentFontSize;
   packages: ThemePackage[];
   disabledThemes: string[];
@@ -87,7 +95,7 @@ interface Preferences {
 
 const DEFAULTS: Preferences = {
   languages: true, rawHtml: false, presentation: true,
-  formats: [...FORMATS], theme: 'core.light', documentFontSize: 100, packages: [], disabledThemes: [],
+  formats: [...FORMATS], theme: 'core.light', companionMode: 'dynamic', documentFontSize: 100, packages: [], disabledThemes: [],
 };
 
 function documentFontSize(value: unknown): DocumentFontSize {
@@ -110,6 +118,7 @@ function readPreferences(): Preferences {
       presentation: stored.presentation !== false,
       formats: Array.isArray(stored.formats) ? FORMATS.filter(format => stored.formats?.includes(format)) : [...FORMATS],
       theme: typeof stored.theme === 'string' ? stored.theme : DEFAULTS.theme,
+      companionMode: companionMode(stored.companionMode),
       documentFontSize: documentFontSize(stored.documentFontSize),
       packages,
       disabledThemes: Array.isArray(stored.disabledThemes) ? stored.disabledThemes.filter(value => typeof value === 'string') : [],
@@ -123,6 +132,13 @@ function isNewerVersion(candidate: string, installed: string): boolean {
   const [major, minor, patch] = candidate.split('.').map(Number);
   const [oldMajor, oldMinor, oldPatch] = installed.split('.').map(Number);
   return major > oldMajor || major === oldMajor && (minor > oldMinor || minor === oldMinor && patch > oldPatch);
+}
+
+// Theme preferences live in localStorage while the atlas is stored in IndexedDB.
+// Serialize multiple application windows across the asynchronous asset write.
+async function changeThemePackage<T>(change: () => Promise<T>): Promise<T> {
+  if (!navigator.locks) return change();
+  return await navigator.locks.request('extendown-theme-packages', change);
 }
 
 export function useExtensions() {
@@ -226,34 +242,87 @@ export function useExtensions() {
     };
   }, [registry]);
   const selectedTheme = preferences.theme === DARK_THEME.id ? DARK_THEME : themes.find(theme => theme.id === preferences.theme);
+  const selectedPackage = selectedTheme && preferences.packages.find(item => item.theme.id === selectedTheme.id);
+  const mascot = selectedPackage?.mascot;
+  const mascotId = selectedPackage?.manifest.id;
+  const mascotVersion = selectedPackage?.manifest.version;
+  const companionOff = preferences.companionMode === 'off';
+  const [atlas, setAtlas] = useState<{ id: string; version: string; url: string }>();
+  useEffect(() => {
+    if (!mascot || !mascotId || !mascotVersion || companionOff) return;
+    let active = true;
+    let url: string | undefined;
+    void getMascotAtlas(mascotId, mascotVersion, mascot).then(bytes => {
+      if (!active || !bytes) return;
+      url = URL.createObjectURL(new Blob([bytes], { type: 'image/webp' }));
+      setAtlas({ id: mascotId, version: mascotVersion, url });
+    }).catch(() => {});
+    return () => {
+      active = false;
+      if (url) URL.revokeObjectURL(url);
+      setAtlas(undefined);
+    };
+  }, [mascotId, mascotVersion, companionOff]);
+  const mascotUrl = atlas && atlas.id === mascotId && atlas.version === mascotVersion ? atlas.url : undefined;
   const style = {
     ...(selectedTheme && themeStyle(selectedTheme.tokens)),
     '--document-font-scale': preferences.documentFontSize / 100,
   };
 
-  function install(item: ThemePackage) {
+  async function install(item: ThemePackage) {
     if (!item.manifest.id.startsWith('org.') && !item.manifest.id.includes('.')) throw new Error('插件 ID 必须使用命名空间。');
     if (item.manifest.id.startsWith('org.extendown.') || item.theme.id.startsWith('core.')) throw new Error('此插件 ID 由 ExtenDown 保留。');
-    const existing = preferences.packages.find(plugin => plugin.manifest.id === item.manifest.id);
-    if (existing && !isNewerVersion(item.manifest.version, existing.manifest.version)) throw new Error('请选择版本更新的主题包。');
-    if (!existing && preferences.packages.length >= 40) throw new Error('主题包数量已达上限。');
-    const probe = new PluginRegistry();
-    for (const other of preferences.packages) {
-      if (other.manifest.id !== item.manifest.id) probe.activate(createThemeModule(other));
-    }
-    if (!probe.activate(createThemeModule(item))) throw new Error(probe.diagnosticsSnapshot().at(-1)?.message ?? '主题无法启用。');
-    update(current => ({
-      ...current, theme: item.theme.id,
-      packages: [...current.packages.filter(plugin => plugin.manifest.id !== item.manifest.id), item],
-      disabledThemes: current.disabledThemes.filter(id => id !== item.manifest.id),
-    }));
+    const { id, version } = item.manifest;
+    const { mascotAtlas, ...metadata } = item;
+    await changeThemePackage(async () => {
+      const { packages } = readPreferences();
+      const existing = packages.find(plugin => plugin.manifest.id === id);
+      if (existing && !isNewerVersion(version, existing.manifest.version)) throw new Error('请选择版本更新的主题包。');
+      if (!existing && packages.length >= 40) throw new Error('主题包数量已达上限。');
+      const probe = new PluginRegistry();
+      for (const other of packages) {
+        if (other.manifest.id !== id) probe.activate(createThemeModule(other));
+      }
+      if (!probe.activate(createThemeModule(metadata))) throw new Error(probe.diagnosticsSnapshot().at(-1)?.message ?? '主题无法启用。');
+      if (metadata.mascot) {
+        if (!mascotAtlas) throw new Error('主题角色缺少图集。');
+        const bitmap = await createImageBitmap(new Blob([mascotAtlas], { type: 'image/webp' })).catch(() => null);
+        const valid = bitmap?.width === metadata.mascot.atlasWidth && bitmap.height === metadata.mascot.atlasHeight;
+        bitmap?.close();
+        if (!valid) throw new Error('无法读取主题角色图集。');
+        await putMascotAtlas(id, version, mascotAtlas);
+      }
+      try {
+        update(current => ({
+          ...current, theme: item.theme.id,
+          packages: [...current.packages.filter(plugin => plugin.manifest.id !== id), metadata],
+          disabledThemes: current.disabledThemes.filter(disabled => disabled !== id),
+        }));
+      } catch (error) {
+        if (mascotAtlas) await deleteMascotAtlas(id, version).catch(() => {});
+        throw error;
+      }
+      if (existing?.mascot) await deleteMascotAtlas(id, existing.manifest.version).catch(() => {});
+    });
+  }
+
+  async function removeTheme(id: string) {
+    await changeThemePackage(async () => {
+      const item = readPreferences().packages.find(plugin => plugin.manifest.id === id);
+      update(state => ({
+        ...state, theme: state.theme === id ? DEFAULTS.theme : state.theme,
+        packages: state.packages.filter(plugin => plugin.manifest.id !== id),
+        disabledThemes: state.disabledThemes.filter(disabled => disabled !== id),
+      }));
+      if (item?.mascot) await deleteMascotAtlas(id, item.manifest.version).catch(() => {});
+    });
   }
 
   return {
     preferences, update, registry, themes, style, dark: selectedTheme?.id === DARK_THEME.id || selectedTheme?.id === 'org.extendown.theme.midnight',
     markdown, formats, focusAvailable, components, pendingComponents, extensionError, componentSnapshot,
     componentsReady: componentSnapshot !== undefined, canManageComponents: componentSnapshot != null,
-    install, changeComponent,
+    install, removeTheme, changeComponent, mascot, mascotUrl,
   };
 }
 
@@ -426,7 +495,7 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
         await installScriptPlugin(item, previous?.current.manifest.version ?? null, previous?.generation);
         setStatus(`已安装 ${item.manifest.name} ${item.manifest.version}。请在列表中启用此版本。`);
       } else {
-        plugins.install(item);
+        await plugins.install(item);
         setStatus('已安装 ' + item.manifest.name);
       }
     } catch (reason) {
@@ -538,11 +607,11 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
     }));
   }
 
-  function removeTheme(id: string) {
-    plugins.update(state => ({
-      ...state, packages: state.packages.filter(item => item.manifest.id !== id),
-      disabledThemes: state.disabledThemes.filter(item => item !== id),
-    }));
+  async function removeTheme(id: string) {
+    setPackageBusy(true);
+    try { await plugins.removeTheme(id); }
+    catch (reason) { setError(errorMessage(reason, '无法卸载主题。')); }
+    finally { setPackageBusy(false); }
   }
 
   async function discardDraft(draft: RecoveryDraft) {
@@ -605,6 +674,12 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
           <option value="core.light">浅色</option>
           {[DARK_THEME, ...plugins.themes].map(theme => <option key={theme.id} value={theme.id}>{theme.name}</option>)}
         </select></label>
+        {plugins.mascot && <label className="setting-field">主题角色<select value={plugins.preferences.companionMode} onChange={event => {
+          const mode = companionMode(event.target.value);
+          plugins.update(state => ({ ...state, companionMode: mode }));
+        }}>
+          {Object.entries(COMPANION_MODES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select></label>}
         <label className="setting-field">文档字号<select value={plugins.preferences.documentFontSize} onChange={event => {
           const size = documentFontSize(Number(event.target.value));
           plugins.update(state => ({ ...state, documentFontSize: size }));

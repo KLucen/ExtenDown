@@ -1,4 +1,5 @@
 import { unzipSync } from 'fflate';
+import { MAX_MASCOT_ATLAS_BYTES } from './mascot-package.ts';
 import { PluginValidationError } from './validation.ts';
 
 export const MAX_PLUGIN_PACKAGE_BYTES = 512 * 1024;
@@ -10,11 +11,14 @@ const entryLimits = {
   'theme.json': 16 * 1024,
   'plugin.js': MAX_PLUGIN_SOURCE_BYTES,
   'preview.png': MAX_PLUGIN_PACKAGE_BYTES,
+  'mascot.json': 16 * 1024,
+  'mascot.webp': MAX_MASCOT_ATLAS_BYTES,
 };
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
 type PluginArchive =
-  | { readonly kind: 'theme'; readonly manifest: unknown; readonly theme: unknown }
+  | { readonly kind: 'theme'; readonly manifest: unknown; readonly theme: unknown;
+      readonly mascot?: unknown; readonly mascotAtlas?: Uint8Array<ArrayBuffer> }
   | { readonly kind: 'command'; readonly manifest: unknown; readonly source: string };
 
 export function readPluginArchive(buffer: ArrayBuffer | Uint8Array): PluginArchive {
@@ -47,15 +51,21 @@ export function readPluginArchive(buffer: ArrayBuffer | Uint8Array): PluginArchi
   const manifestBytes = files['manifest.json'];
   const themeBytes = files['theme.json'];
   const sourceBytes = files['plugin.js'];
+  const mascotBytes = files['mascot.json'];
+  const atlas = files['mascot.webp'];
   if (!manifestBytes || Boolean(themeBytes) === Boolean(sourceBytes) ||
       (sourceBytes && entrySizes.has('preview.png')) ||
       Object.entries(files).some(([name, content]) => content.byteLength !== entrySizes.get(name))) {
     throw new PluginValidationError('插件包需要 manifest.json 和唯一入口 theme.json 或 plugin.js。');
   }
+  if (Boolean(mascotBytes) !== Boolean(atlas) || (sourceBytes && mascotBytes)) {
+    throw new PluginValidationError('角色主题须同时提供 mascot.json 和 mascot.webp。');
+  }
   try {
     const manifest: unknown = JSON.parse(decoder.decode(manifestBytes));
     return themeBytes
-      ? { kind: 'theme', manifest, theme: JSON.parse(decoder.decode(themeBytes)) as unknown }
+      ? { kind: 'theme', manifest, theme: JSON.parse(decoder.decode(themeBytes)) as unknown,
+          ...(mascotBytes && atlas ? { mascot: JSON.parse(decoder.decode(mascotBytes)) as unknown, mascotAtlas: atlas } : {}) }
       : { kind: 'command', manifest, source: decoder.decode(sourceBytes) };
   } catch {
     throw new PluginValidationError('插件包包含无法读取的 UTF-8 文本或 JSON。');

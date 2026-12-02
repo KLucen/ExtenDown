@@ -113,6 +113,10 @@ Windows 首次安装以核心功能为基础，并可在安装向导勾选额外
 
 在「设置 → 插件」选择「安装插件文件」，再用「设置 → 常规 → 外观」切换。插件列表可停用或卸载本地主题。安装状态与启用设置保存在当前应用的本地配置中。
 
+带角色的主题声明 `hostApi: "^1.2.0"`，并在包根目录同时放置 `mascot.json` 和 `mascot.webp`。角色图集使用静态 WebP，单边最大 2,048 像素。角色配置上限为 16 KiB，包含全部素材的插件包上限为 512 KiB。
+
+`mascot.json` 使用 `schemaVersion: 1`，包含角色画布 `width`、`height`（单边最大 1,024）、图集 `atlasWidth`、`atlasHeight`、头部转动锚点 `headPivot` 和从后向前排列的 `layers`。每个图层使用 `id`、图集裁切区 `source: [x, y, width, height]` 和画布位置 `position: [x, y]`，坐标为像素整数。至少包含身体 `body` 和双侧虹膜 `pupil-left`、`pupil-right`。 [图层 ID 与校验规则](../src/core/plugins/mascot-package.ts)
+
 ## 导出
 
 顶栏的「导出」使用点击时的草稿快照。弹窗显示格式选项、内容预览和建议文件名，点击导出后由系统保存对话框选定目标。浏览器版用下载代替保存对话框。PDF 分页和图片尺寸以生成的文件为准。

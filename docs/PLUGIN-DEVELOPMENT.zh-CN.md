@@ -43,7 +43,7 @@ node --experimental-strip-types scripts/create-extendown-plugin.mjs pack ../Exte
 ```
 
 - 用自己的命名空间声明 `id`。每个贡献使用插件 ID 或以插件 ID 加一个点开头的命令 ID。`contributes` 可声明 1–20 个不重复的命令。
-- `version` 使用稳定版 `major.minor.patch`。`hostApi` 支持精确版本和 `^` 范围，当前宿主 API 版本为 `1.1.0`。
+- `version` 使用稳定版 `major.minor.patch`。`hostApi` 支持精确版本和 `^` 范围，当前宿主提供 `1.2.0`、`1.1.0` 和 `1.0.0` 三个兼容版本。
 - `permissions` 可为空。申请 `document.read` 后，运行时可收到当前窗口的文档文本与修订号。提议替换 Markdown 源码需要同时声明 `document.read` 与 `document.transform`。
 - 宿主 API `1.1.0` 起，命令插件可在 `formattingToolbar` 中声明宿主提供的正文格式操作。格式工具栏插件可将 `contributes` 设为空数组，不申请文档权限，启用后即可在选中文字时显示格式栏。
 - 命令插件可用 `commandLabels` 为 `contributes` 中的命令设置简短、易识别的显示名称。旧插件不声明时仍会显示命令 ID。
@@ -84,4 +84,4 @@ function run(input) {
 
 要从应用内的「GitHub 插件目录」分发插件，先将验证后的 `.edplugin` 发布到 ExtendownPlugin 的 Release，再将插件 ID、版本、类型、Release 标签、附件名和 SHA-256 加入该仓库的 `catalog.json`。[插件仓库](https://github.com/KLucen/ExtendownPlugin)
 
-主题 `.edplugin` 继续使用原有主题格式，可通过同一入口安装。 [主题包格式](TAURI-GUIDE.zh-CN.md#主题包)
+主题 `.edplugin` 可通过同一入口安装。宿主 API `1.2.0` 支持附带声明式角色图层的主题。 [主题包格式](TAURI-GUIDE.zh-CN.md#主题包)

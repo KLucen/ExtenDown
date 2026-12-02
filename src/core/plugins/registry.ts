@@ -1,8 +1,7 @@
 import type {
   Disposable, PluginContributionMap, PluginDiagnostic, PluginKind, PluginManifest, PluginModule, PluginRegistryLike,
 } from './contracts.ts';
-import { PLUGIN_API_VERSION } from './contracts.ts';
-import { satisfiesPluginVersion, validatePluginManifest } from './validation.ts';
+import { satisfiesPluginVersion, supportsPluginHostApi, validatePluginManifest } from './validation.ts';
 
 interface RegisteredContribution {
   readonly pluginId: string;
@@ -44,7 +43,7 @@ export class PluginRegistry implements PluginRegistryLike {
       this.diagnostics.push({ pluginId, code: 'manifest-invalid', message: error instanceof Error ? error.message : '插件清单无效。' });
       return false;
     }
-    if (!satisfiesPluginVersion(PLUGIN_API_VERSION, manifest.hostApi)) {
+    if (!supportsPluginHostApi(manifest.hostApi)) {
       this.diagnostics.push({ pluginId: manifest.id, code: 'host-api-incompatible', message: '插件要求的 API 版本与当前应用不兼容。' });
       return false;
     }

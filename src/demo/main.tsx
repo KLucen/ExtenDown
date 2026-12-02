@@ -29,6 +29,7 @@ import { ScriptCommands, useScriptPlugins, type ScriptRunEntry } from './script-
 import { Settings, useExtensions } from './settings';
 import { CommandPalette, EditorSearch, useCommandShortcuts, useShortcuts } from './commands';
 import { WorkspacePanel } from './workspace-panel';
+import { ThemeCompanion } from './theme-companion';
 import { ReadingSearch, usePreviewJump, useSplitScroll } from './preview-navigation';
 import './style.css';
 
@@ -97,6 +98,8 @@ function App() {
   }, [view.key]);
   const mixed = view.format.lineEnding === 'mixed';
   const focused = presentation && plugins.focusAvailable;
+  const roleMode = plugins.preferences.companionMode;
+  const showRole = Boolean(plugins.mascot && plugins.mascotUrl && roleMode !== 'off' && !focused);
   const activeMode = focused ? 'preview' : mode;
   const revision = session.currentRevision();
   // Preview editing uses source offsets for every direct edit. Rendering a
@@ -418,7 +421,7 @@ function App() {
           reorderEnabled={writable && !focused} onNavigate={navigateOutline} onReorder={reorderOutline} />
         {desktop && <WorkspacePanel open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} session={session}
           onJumpToPosition={offset => jump(offset)} />}
-        <section className="document">
+        <section className="document" data-theme-companion={showRole || undefined}>
           {(session.notice || session.error || mixed) && <div className="document-bar">
             {mixed && <>
               <span className="dirty">混合换行 · 只读</span>
@@ -465,6 +468,10 @@ function App() {
                   editing={!focused ? editing : undefined} />
               </div>
             </section>}
+            {showRole && plugins.mascot && plugins.mascotUrl && <div className="theme-companion-rail" aria-hidden="true">
+              <ThemeCompanion atlasUrl={plugins.mascotUrl} mascot={plugins.mascot} mode={roleMode}
+                paused={Boolean(settings || exportSnapshot || paletteOpen || scriptCommand !== null || convertLineEndings || confirmClose)} />
+            </div>}
           </div>
         </section>
       </main>
@@ -477,6 +484,13 @@ function App() {
             onClick={() => setSyncScroll(value => !value)}>同步滚动</button>}
         </div>
         <div className="status-actions">
+          {plugins.mascot && !focused && <button type="button" className="theme-companion-settings"
+            aria-label="设置主题角色" title="设置主题角色" onClick={() => openSettings()}>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25"
+              strokeLinejoin="round" strokeLinecap="round" aria-hidden="true">
+              <path d="M8 12.8V9.6C4.3 9.4 2 7 2 3.8c2.4.1 4.5 1.2 6 3.5 1.5-2.3 3.6-3.4 6-3.5 0 3.2-2.3 5.6-6 5.8" />
+            </svg>
+          </button>}
           <div className="status-view-modes" role="group" aria-label="编辑视图">
             {MODES.map(item => <button key={item.value} type="button" aria-label={item.label}
               title={item.label} aria-pressed={activeMode === item.value} disabled={pending}

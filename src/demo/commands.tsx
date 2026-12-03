@@ -224,6 +224,8 @@ export function ShortcutSettings({ shortcuts, commands = coreCommands }: {
 export interface EditorSearchProps {
   readonly mode: 'find' | 'replace';
   readonly source: string;
+  readonly query: string;
+  readonly onQueryChange: (query: string) => void;
   readonly selection: EditorSelection;
   readonly readSource: () => string;
   readonly onSelect: (start: number, end: number) => void;
@@ -234,9 +236,8 @@ export interface EditorSearchProps {
   readonly onModeChange?: (mode: 'find' | 'replace') => void;
 }
 
-export function EditorSearch({ mode, source, selection, readSource, onSelect, onPatch, onReplaceAll, readOnly, onClose, onModeChange }: EditorSearchProps) {
+export function EditorSearch({ mode, source, query, onQueryChange, selection, readSource, onSelect, onPatch, onReplaceAll, readOnly, onClose, onModeChange }: EditorSearchProps) {
   const input = useRef<HTMLInputElement>(null);
-  const [query, setQuery] = useState('');
   const [replacement, setReplacement] = useState('');
   const [message, setMessage] = useState('');
   const matches = useMemo(() => findEditorTextMatches(source, query), [source, query]);
@@ -288,7 +289,7 @@ export function EditorSearch({ mode, source, selection, readSource, onSelect, on
       if (event.key === 'Enter' && event.shiftKey) { event.preventDefault(); find(true); }
     }}>
     <input ref={input} id="editor-search-query" aria-label="查找源码文字" placeholder="查找源码文字" value={query}
-      onChange={event => { setQuery(event.target.value); setMessage(''); }} />
+      onChange={event => { onQueryChange(event.target.value); setMessage(''); }} />
     <button type="button" disabled={!matches.length} onClick={() => find(true)}>上一处</button>
     <button type="submit" disabled={!matches.length}>下一处</button>
     {onModeChange && <button type="button" aria-pressed={mode === 'replace'} onClick={() => onModeChange(mode === 'replace' ? 'find' : 'replace')}>替换</button>}

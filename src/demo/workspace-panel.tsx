@@ -1,12 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent, MouseEvent } from 'react';
 import { useConfirmation } from './confirmation-dialog';
 import { errorMessage, useDocument, type WorkspaceDiskStatus } from './document-session';
-import { hasAnchor, markdownAnchors, offsetAtLine, readLocalLinks } from './workspace-links';
+import { hasAnchor, markdownAnchors, offsetAtLine, readLocalLinks, workspaceSearchOffset } from './workspace-links';
 import './workspace-panel.css';
 
 interface Root { id: string; name: string; path: string }
+interface RenamedRoot { previousId: string; root: Root }
 interface Entry { name: string; path: string; directory: boolean; document: boolean; linked: boolean }
 interface Listing { entries: Entry[]; limited: boolean }
 interface DocumentListing extends Listing { skipped: number; scanId: string | null }
@@ -60,6 +62,7 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
   const menuRef = useRef<HTMLDivElement>(null);
   const nameDialog = useRef<HTMLDialogElement>(null);
   const jump = useRef(onJumpToPosition);
+  const jumpToLocation = useRef<(line: number, searchPreview?: string | null) => void>(() => {});
   const diskStatus = useRef(session.noteWorkspaceDiskStatus);
   const visibleTab = useRef(open ? tab : null);
   const statusVersion = useRef(0);
@@ -68,6 +71,13 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
   const scannedWorkspace = useRef<string | null>(null);
   const handledLocation = useRef(session.workspaceLocation);
   jump.current = onJumpToPosition;
+  jumpToLocation.current = (line, searchPreview) => {
+    const source = session.currentSource();
+    const offset = searchPreview ? workspaceSearchOffset(source, session.view.initialSource, line, searchPreview)
+      : offsetAtLine(source, line);
+    if (offset === null) session.setNotice('当前正文的匹配位置已变更。搜索结果仍显示已保存版本。');
+    else jump.current?.(offset);
+  };
   diskStatus.current = session.noteWorkspaceDiskStatus;
   visibleTab.current = open ? tab : null;
 
@@ -76,7 +86,7 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
     if (!location || location === handledLocation.current || location.documentId !== session.view.documentId) return;
     const frame = window.requestAnimationFrame(() => {
       handledLocation.current = location;
-      jump.current?.(offsetAtLine(session.currentSource(), location.line));
+      jumpToLocation.current(location.line, location.searchPreview);
     });
     return () => window.cancelAnimationFrame(frame);
   }, [session.workspaceLocation, session.view.documentId]);
@@ -258,11 +268,12 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
     setLocate(null);
   }, [folders, documents, documentPage, locate, tab, open]);
 
-  function activateRoot(selected: Root | null) {
+  const setWorkspaceImageScope = session.setWorkspaceImageScope;
+  const activateRoot = useCallback((selected: Root | null) => {
     stopDocuments(false);
     scannedWorkspace.current = null;
     rootRef.current = selected;
-    session.setWorkspaceImageScope(selected?.id ?? null);
+    setWorkspaceImageScope(selected?.id ?? null);
     searchVersion.current += 1;
     setRoot(selected);
     setFolders({});
@@ -279,7 +290,19 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
     setLocate(null);
     setTab('documents');
     setQuery('');
-  }
+  }, [setWorkspaceImageScope, stopDocuments]);
+
+  useEffect(() => {
+    let active = true;
+    const subscription = listen<RenamedRoot>('extendown://workspace-root-renamed', ({ payload }) => {
+      if (active && rootRef.current?.id === payload.previousId) activateRoot(payload.root);
+    });
+    void subscription.catch(() => {});
+    return () => {
+      active = false;
+      void subscription.then(unlisten => unlisten()).catch(() => {});
+    };
+  }, [activateRoot]);
 
   async function run(action: () => Promise<void>, fallback: string) {
     if (busy) return;
@@ -329,13 +352,13 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
     setLocate(current.relative);
   }
 
-  function openFile(relative: string, newWindow = false, line?: number) {
+  function openFile(relative: string, newWindow = false, line?: number, searchPreview?: string) {
     if (!root || session.pending) return;
     if (current?.relative === relative && current.status !== 'missing') {
-      if (line !== undefined && session.canLeaveInput()) jump.current?.(offsetAtLine(session.currentSource(), line));
+      if (line !== undefined && session.canLeaveInput()) jumpToLocation.current(line, searchPreview);
       return;
     }
-    void session.openWorkspaceFile(root.id, relative, newWindow, line);
+    void session.openWorkspaceFile(root.id, relative, newWindow, line, searchPreview);
   }
 
   function showMenu(entry: Entry, origin: HTMLElement, x: number, y: number) {
@@ -396,8 +419,8 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
     await run(async () => {
       const { value, path, kind } = nameEdit;
       if (kind === 'rename') {
-        if (!await session.renameWorkspaceEntry(root.id, path, value)) return;
-        const updated = (parentPath(path) ? parentPath(path) + '/' : '') + value;
+        const updated = await session.renameWorkspaceEntry(root.id, path, value);
+        if (!updated) return;
         const retarget = (subpath: string) => subpath === path || subpath.startsWith(path + '/')
           ? updated + subpath.slice(path.length) : subpath;
         const directories = expanded.map(retarget);
@@ -620,7 +643,7 @@ export function WorkspacePanel({ open, onClose, session, onJumpToPosition }: Wor
               {results.limited && ' · 已达搜索上限'}{results.skipped > 0 && ' · 跳过 ' + results.skipped + ' 项'}
             </p>
             {results.hits.map(hit => <button type="button" key={hit.path + ':' + hit.line} title={hit.path}
-              disabled={session.pending} onClick={() => openFile(hit.path, false, hit.line ?? undefined)}>
+              disabled={session.pending} onClick={() => openFile(hit.path, false, hit.line ?? undefined, hit.preview ?? undefined)}>
               <span>{hit.path}{hit.line && <small> · 第 {hit.line} 行</small>}</span>
               {hit.preview && <small>{hit.preview}</small>}
             </button>)}

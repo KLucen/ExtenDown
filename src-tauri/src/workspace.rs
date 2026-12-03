@@ -1,6 +1,6 @@
 use crate::document::{
-    CommandResult, MAX_DOCUMENT_BYTES, OpenedDocument, bounded_read, filename, publish,
-    supported_path,
+    CommandResult, MAX_DOCUMENT_BYTES, OpenedDocument, WorkspaceLocation, WorkspacePosition,
+    bounded_read, filename, publish, relocated_path, supported_path,
 };
 use crate::{draft_dir, lock_store, open_canonical_path, recovery};
 use percent_encoding::percent_decode_str;
@@ -11,7 +11,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{Emitter, Manager, WebviewWindow};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -27,6 +27,30 @@ impl Workspaces {
     }
 }
 
+fn retarget_roots(
+    roots: &mut HashMap<String, Root>,
+    original: &Path,
+    target: &Path,
+) -> Vec<(String, RenamedRoot)> {
+    let mut renamed = Vec::new();
+    for (label, root) in roots {
+        let Some(path) = relocated_path(&root.path, original, target) else {
+            continue;
+        };
+        let updated = Root::new(Uuid::new_v4().to_string(), path);
+        let previous = std::mem::replace(root, updated);
+        previous.cancel_scan(None);
+        renamed.push((
+            label.clone(),
+            RenamedRoot {
+                previous_id: previous.id,
+                root: root.view(),
+            },
+        ));
+    }
+    renamed
+}
+
 #[derive(Clone)]
 struct Root {
     id: String,
@@ -34,12 +58,19 @@ struct Root {
     scan: Arc<Mutex<Option<Arc<ScanSession>>>>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RootView {
     id: String,
     name: String,
     path: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenamedRoot {
+    previous_id: String,
+    root: RootView,
 }
 
 fn display_path(path: &Path) -> String {
@@ -109,6 +140,18 @@ impl Root {
             id,
             path,
             scan: Arc::default(),
+        }
+    }
+
+    fn view(&self) -> RootView {
+        RootView {
+            id: self.id.clone(),
+            name: self
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| display_path(&self.path)),
+            path: display_path(&self.path),
         }
     }
 
@@ -213,15 +256,7 @@ pub async fn choose_workspace(window: WebviewWindow) -> CommandResult<Option<Roo
         .map_err(|_| "workspace-unavailable")?;
     let root = Root::new(Uuid::new_v4().to_string(), path);
     root.ensure_available()?;
-    let selected = RootView {
-        id: root.id.clone(),
-        name: root
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| display_path(&root.path)),
-        path: display_path(&root.path),
-    };
+    let selected = root.view();
     let previous = window
         .state::<Workspaces>()
         .0
@@ -353,27 +388,13 @@ pub async fn workspace_list(
     .map_err(|_| "workspace-read-failed")?
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Location {
-    document_id: String,
-    line: u32,
-}
-
-pub fn request_location(app: &AppHandle, owner: &str, document_id: String, line: u32) {
-    let _ = app.emit_to(
-        owner,
-        "extendown://workspace-location",
-        Location { document_id, line },
-    );
-}
-
 #[tauri::command]
-pub fn workspace_initial_location(window: WebviewWindow) -> CommandResult<Option<Location>> {
+pub fn workspace_initial_location(
+    window: WebviewWindow,
+) -> CommandResult<Option<WorkspaceLocation>> {
     Ok(lock_store(window.app_handle())?
         .workspace_locations
-        .remove(window.label())
-        .map(|(document_id, line)| Location { document_id, line }))
+        .remove(window.label()))
 }
 
 #[tauri::command]
@@ -382,7 +403,7 @@ pub async fn workspace_open(
     workspace_id: String,
     relative: String,
     new_window: bool,
-    line: Option<u32>,
+    position: Option<WorkspacePosition>,
 ) -> CommandResult<Option<OpenedDocument>> {
     let root = workspace(&window, &workspace_id)?;
     let relative = relative_path(&relative)?;
@@ -394,7 +415,12 @@ pub async fn workspace_open(
         window.app_handle(),
         path,
         (!new_window).then_some(window.label()),
-        line,
+        position.filter(|position| {
+            position.line > 0
+                && position.search_preview.as_ref().is_none_or(|preview| {
+                    !preview.is_empty() && preview.len() <= MAX_SEARCH_PREVIEW * 4
+                })
+        }),
     )?;
     Ok(if new_window { None } else { opened })
 }
@@ -470,6 +496,13 @@ struct RenamedDocument {
     name: String,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRename {
+    relative: String,
+    draft_update_failed: bool,
+}
+
 fn rename_entry(path: &Path, target: &Path) -> CommandResult<()> {
     if path == target {
         return Ok(());
@@ -503,7 +536,7 @@ pub async fn workspace_rename(
     workspace_id: String,
     relative: String,
     name: String,
-) -> CommandResult<String> {
+) -> CommandResult<WorkspaceRename> {
     if !valid_component(&name) {
         return Err("workspace-invalid-name");
     }
@@ -514,31 +547,34 @@ pub async fn workspace_rename(
         return Err("workspace-invalid-name");
     }
     let target = path.with_file_name(&name);
+    let relative =
+        relative_string(&relative.with_file_name(name)).ok_or("workspace-invalid-path")?;
+    if path == target {
+        return Ok(WorkspaceRename {
+            relative,
+            draft_update_failed: false,
+        });
+    }
     let app = window.app_handle();
     let mut store = lock_store(app)?;
-    rename_entry(&path, &target)?;
+    let renamed_roots = {
+        let workspaces = app.state::<Workspaces>();
+        let mut roots = workspaces.0.lock().map_err(|_| "state-failed")?;
+        rename_entry(&path, &target)?;
+        retarget_roots(&mut roots, &path, &target)
+    };
     for (label, session) in &mut store.windows {
-        let Some(suffix) = session
+        let Some(new_path) = session
             .document
             .path
             .as_deref()
-            .and_then(|current| current.strip_prefix(&path).ok())
+            .and_then(|current| relocated_path(current, &path, &target))
         else {
             continue;
-        };
-        let new_path = if suffix.as_os_str().is_empty() {
-            target.clone()
-        } else {
-            target.join(suffix)
         };
         session.document.path = Some(new_path.clone());
         session.document.name = filename(&new_path);
         let document_id = session.document.document_id.clone();
-        if let Ok(directory) = draft_dir(app) {
-            if let Ok(draft) = recovery::RecoveryDraft::read(&directory, &document_id) {
-                let _ = recovery::RecoveryDraft::write(&directory, session, draft.source);
-            }
-        }
         let _ = app.emit_to(
             label,
             "extendown://workspace-renamed",
@@ -552,7 +588,16 @@ pub async fn workspace_rename(
     if let Ok(directory) = crate::data_dir(app) {
         let _ = recovery::retarget_recent(&directory, &path, &target);
     }
-    relative_string(&relative.with_file_name(name)).ok_or("workspace-invalid-path")
+    let draft_update_failed = draft_dir(app)
+        .and_then(|directory| recovery::RecoveryDraft::retarget(&directory, &path, &target))
+        .is_err();
+    for (label, root) in renamed_roots {
+        let _ = app.emit_to(&label, "extendown://workspace-root-renamed", root);
+    }
+    Ok(WorkspaceRename {
+        relative,
+        draft_update_failed,
+    })
 }
 
 #[tauri::command]
@@ -649,6 +694,7 @@ pub struct SearchResults {
 const MAX_SEARCH_ENTRIES: usize = 20_000;
 const MAX_SEARCH_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SEARCH_RESULTS: usize = 200;
+const MAX_SEARCH_PREVIEW: usize = 180;
 const MAX_DIRECTORY_ENTRIES: usize = 10_000;
 const MAX_WORKSPACE_DOCUMENTS: usize = 20_000;
 const MAX_WORKSPACE_SCAN_ENTRIES: usize = 50_000;
@@ -915,7 +961,7 @@ fn search(root: &Root, query: &str, in_contents: bool) -> CommandResult<SearchRe
                     result.hits.push(SearchHit {
                         path: entry.path.clone(),
                         line: Some(number + 1),
-                        preview: Some(line.trim().chars().take(180).collect()),
+                        preview: Some(line.trim().chars().take(MAX_SEARCH_PREVIEW).collect()),
                     });
                 }
             } else if entry.path.to_lowercase().contains(&query) {
@@ -1156,6 +1202,30 @@ mod tests {
             "notes/中文.md"
         );
         assert_eq!(search(&root, "命中", true).unwrap().hits[0].line, Some(3));
+    }
+
+    #[test]
+    fn retargets_nested_workspace_roots_and_cancels_their_old_scans() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = root(folder.path());
+        let original = root.path.join("old");
+        let target = root.path.join("new");
+        fs::create_dir_all(original.join("nested")).unwrap();
+        let selected = Root::new("nested-root".into(), original.join("nested"));
+        let scan = selected.document_scan(None).unwrap();
+        let mut roots = HashMap::from([("parent".into(), root), ("nested".into(), selected)]);
+
+        fs::rename(&original, &target).unwrap();
+        let updates = retarget_roots(&mut roots, &original, &target);
+
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, "nested");
+        assert_eq!(updates[0].1.previous_id, "nested-root");
+        assert_eq!(roots["parent"].id, "test");
+        assert_eq!(roots["nested"].path, target.join("nested"));
+        assert_eq!(roots["nested"].id, updates[0].1.root.id);
+        assert!(scan.cancelled.load(Ordering::Relaxed));
+        assert!(roots["nested"].ensure_available().is_ok());
     }
 
     #[test]

@@ -10,8 +10,9 @@ mod workspace;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use document::{
-    CommandResult, DocumentSession, DocumentStore, LineEnding, OpenedDocument, bounded_read,
-    existing_document_path, publish, save_document_path, supported_path,
+    CommandResult, DocumentSession, DocumentStore, LineEnding, OpenedDocument, WorkspaceLocation,
+    WorkspacePosition, bounded_read, existing_document_path, publish, save_document_path,
+    supported_path,
 };
 use percent_encoding::percent_decode_str;
 use recovery::{DraftSummary, RecentDocument, RecoveryDraft};
@@ -85,7 +86,7 @@ fn open_canonical_path(
     app: &AppHandle,
     path: PathBuf,
     current_window: Option<&str>,
-    line: Option<u32>,
+    position: Option<WorkspacePosition>,
 ) -> CommandResult<Option<OpenedDocument>> {
     let mut store = lock_store(app)?;
     if let Some(owner) = store.owner(&path).map(str::to_owned) {
@@ -95,8 +96,15 @@ fn open_canonical_path(
             .map(|session| session.document.document_id.clone());
         drop(store);
         focus_window(app, &owner);
-        if let (Some(id), Some(line)) = (id, line) {
-            workspace::request_location(app, &owner, id, line);
+        if let (Some(document_id), Some(position)) = (id, position) {
+            let _ = app.emit_to(
+                &owner,
+                "extendown://workspace-location",
+                WorkspaceLocation {
+                    document_id,
+                    position,
+                },
+            );
         }
         return Ok(None);
     }
@@ -107,10 +115,14 @@ fn open_canonical_path(
         str::to_owned,
     );
     store.windows.insert(label.clone(), session);
-    if let (None, Some(line)) = (current_window, line) {
-        store
-            .workspace_locations
-            .insert(label.clone(), (document.document_id.clone(), line));
+    if let (None, Some(position)) = (current_window, position) {
+        store.workspace_locations.insert(
+            label.clone(),
+            WorkspaceLocation {
+                document_id: document.document_id.clone(),
+                position,
+            },
+        );
     }
     remember_path(app, &path);
     drop(store);

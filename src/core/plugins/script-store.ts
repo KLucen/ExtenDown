@@ -11,6 +11,11 @@ export interface ScriptPluginRecord {
   readonly generation: string;
 }
 
+export interface ScriptPluginInventory {
+  readonly records: ScriptPluginRecord[];
+  readonly invalidKeys: IDBValidKey[];
+}
+
 let databaseRequest: Promise<IDBDatabase> | undefined;
 let channel: BroadcastChannel | undefined;
 const listeners = new Set<() => void>();
@@ -77,21 +82,50 @@ function getRequest<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-export async function listScriptPlugins(): Promise<ScriptPluginRecord[]> {
+function validRecord(key: IDBValidKey, value: unknown): ScriptPluginRecord | undefined {
+  try {
+    const record = storedRecord(value);
+    return record.current.manifest.id === key ? record : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function scanPlugins(collection: IDBObjectStore, complete: (inventory: ScriptPluginInventory) => void) {
+  const records: ScriptPluginRecord[] = [];
+  const invalidKeys: IDBValidKey[] = [];
+  const request = collection.openCursor();
+  request.onsuccess = () => {
+    const cursor = request.result;
+    if (!cursor) {
+      complete({ records, invalidKeys });
+      return;
+    }
+    const record = validRecord(cursor.primaryKey, cursor.value);
+    if (record) records.push(record);
+    else invalidKeys.push(cursor.primaryKey);
+    cursor.continue();
+  };
+  return request;
+}
+
+export async function listScriptPlugins(): Promise<ScriptPluginInventory> {
   const database = await openDatabase();
   const collection = database.transaction(COLLECTION, 'readonly').objectStore(COLLECTION);
-  const rows: unknown[] = await getRequest(collection.getAll());
-  return rows.map(storedRecord).sort((a, b) => a.current.manifest.id.localeCompare(b.current.manifest.id));
+  return new Promise((resolve, reject) => {
+    const request = scanPlugins(collection, inventory => {
+      inventory.records.sort((a, b) => a.current.manifest.id.localeCompare(b.current.manifest.id));
+      resolve(inventory);
+    });
+    request.onerror = () => reject(new Error('无法读取命令插件。'));
+  });
 }
 
 export async function getScriptPlugin(id: string): Promise<ScriptPluginRecord | null> {
   const database = await openDatabase();
   const collection = database.transaction(COLLECTION, 'readonly').objectStore(COLLECTION);
   const value: unknown = await getRequest(collection.get(id));
-  if (value === undefined) return null;
-  const installed = storedRecord(value);
-  if (installed.current.manifest.id !== id) throw new Error('命令插件记录的 ID 不匹配。');
-  return installed;
+  return validRecord(id, value) ?? null;
 }
 
 function state(current: ScriptPlugin, previous: ScriptPlugin | null, enabled: boolean): ScriptPluginRecord {
@@ -137,10 +171,8 @@ async function changeRecord(
     let failure: unknown;
     transaction.oncomplete = () => resolve();
     transaction.onabort = () => reject(failure ?? new Error('无法更新命令插件。'));
-    const request = collection.getAll();
-    request.onsuccess = () => {
+    scanPlugins(collection, ({ records }) => {
       try {
-        const records = (request.result as unknown[]).map(storedRecord);
         const existing = records.find(record => record.current.manifest.id === id);
         checkVersion(existing, expectedVersion, expectedGeneration);
         const next = change(existing, records);
@@ -150,7 +182,7 @@ async function changeRecord(
         failure = error;
         transaction.abort();
       }
-    };
+    });
   });
   publishChange();
 }
@@ -200,4 +232,26 @@ export function rollbackScriptPlugin(
 
 export function uninstallScriptPlugin(id: string, version: string, expectedGeneration?: string): Promise<void> {
   return changeRecord(id, version, expectedGeneration, () => null);
+}
+
+export async function removeInvalidScriptPlugin(key: IDBValidKey): Promise<void> {
+  const database = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction(COLLECTION, 'readwrite');
+    const request = transaction.objectStore(COLLECTION).openCursor(key);
+    let failure: Error | undefined;
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(failure ?? new Error('无法移除损坏的命令插件记录。'));
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) return;
+      if (validRecord(cursor.primaryKey, cursor.value)) {
+        failure = new Error('此插件已在其他窗口修复，请刷新列表。');
+        transaction.abort();
+        return;
+      }
+      cursor.delete();
+    };
+  });
+  publishChange();
 }

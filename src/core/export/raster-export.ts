@@ -16,6 +16,13 @@ const IMAGE_MIME = { png: 'image/png', jpg: 'image/jpeg' } as const;
 type RasterFormat = keyof typeof IMAGE_MIME;
 type VerticalBand = Readonly<{ top: number; bottom: number }>;
 type Page = Readonly<{ top: number; height: number }>;
+interface RasterLayout {
+  readonly pages: readonly Page[];
+  readonly markup: string;
+  readonly width: number;
+  readonly documentHeight: number;
+  readonly background: string;
+}
 
 export interface ExportProgress {
   readonly signal: AbortSignal;
@@ -149,7 +156,7 @@ async function withExportPage<T>(
   width: number,
   padding: number,
   options: Readonly<ExportOptions> | undefined,
-  render: (body: HTMLElement) => Promise<T>,
+  render: (body: HTMLElement) => T | Promise<T>,
   maxImageHeight?: number,
   signal?: AbortSignal,
 ): Promise<T> {
@@ -217,6 +224,10 @@ function captureDocument(body: HTMLElement): string {
   return new XMLSerializer().serializeToString(fragment);
 }
 
+function rasterLayout(body: HTMLElement, width: number, pages: readonly Page[], background: string): RasterLayout {
+  return { width, pages, background, markup: captureDocument(body), documentHeight: Math.ceil(body.getBoundingClientRect().height) };
+}
+
 async function capture(
   markup: string,
   width: number,
@@ -253,16 +264,12 @@ function encodeCanvas(canvas: HTMLCanvasElement, mime: string): Promise<Blob> {
 }
 
 async function captureImage(
-  markup: string,
+  layout: RasterLayout,
+  page: Page,
   format: RasterFormat,
-  width: number,
-  documentHeight: number,
-  height: number,
   scale: number,
-  background: string,
-  top = 0,
 ): Promise<Uint8Array> {
-  const canvas = await capture(markup, width, documentHeight, height, scale, background, top);
+  const canvas = await capture(layout.markup, layout.width, layout.documentHeight, page.height, scale, layout.background, page.top);
   try {
     const image = await encodeCanvas(canvas, IMAGE_MIME[format]);
     return new Uint8Array(await image.arrayBuffer());
@@ -271,51 +278,56 @@ async function captureImage(
   }
 }
 
+function prepareImageLayout(content: ExportContent, options?: Readonly<ExportOptions>, signal?: AbortSignal) {
+  const scale = outputScale(options);
+  const background = exportBackground(options);
+  const split = options?.splitImages;
+  return withExportPage(content, IMAGE_WIDTH, 36, options, body => {
+    const height = Math.ceil(body.getBoundingClientRect().height);
+    if (!split) {
+      try {
+        rasterDimensions(IMAGE_WIDTH, height, scale);
+      } catch (error) {
+        if (error instanceof ExportError && error.code === 'document-too-large') {
+          throw new ExportError('document-too-large', '单张图片超出尺寸上限。请降低清晰度或选择分段图片（ZIP）。');
+        }
+        throw error;
+      }
+    }
+    const pages = split ? pageCuts(body, IMAGE_SEGMENT_HEIGHT, MAX_IMAGE_SEGMENTS) : [{ top: 0, height }];
+    return { ...rasterLayout(body, IMAGE_WIDTH, pages, background), kind: 'image' as const, scale };
+  }, split ? IMAGE_SEGMENT_HEIGHT - 8 : undefined, signal);
+}
+
 async function renderImage(
   content: ExportContent,
   format: RasterFormat,
   options?: Readonly<ExportOptions>,
   progress?: ExportProgress,
 ): Promise<Uint8Array> {
-  const scale = outputScale(options);
-  const background = exportBackground(options);
-  if (options?.splitImages) {
-    return withExportPage(content, IMAGE_WIDTH, 36, options, async body => {
-      const segments = pageCuts(body, IMAGE_SEGMENT_HEIGHT, MAX_IMAGE_SEGMENTS);
-      const markup = captureDocument(body);
-      const height = Math.ceil(body.getBoundingClientRect().height);
-      const files: Record<string, Uint8Array> = {};
-      let payloadBytes = 0;
-      progress?.onPage(0, segments.length);
-      for (const [index, segment] of segments.entries()) {
-        checkAborted(progress);
-        const image = await captureImage(markup, format, IMAGE_WIDTH, height, segment.height, scale, background, segment.top);
-        checkAborted(progress);
-        payloadBytes += image.length;
-        if (payloadBytes > MAX_OUTPUT_BYTES) {
-          throw new ExportError('document-too-large', '分段图片超过 64 MiB。请选择较低清晰度，或拆分文档。');
-        }
-        files[`page-${String(index + 1).padStart(3, '0')}.${format}`] = image;
-        progress?.onPage(index + 1, segments.length);
-      }
-      return zipSync(files, { level: 0 });
-    }, IMAGE_SEGMENT_HEIGHT - 8, progress?.signal);
+  const layout = await prepareImageLayout(content, options, progress?.signal);
+  checkAborted(progress);
+  progress?.onPage(0, layout.pages.length);
+  if (!options?.splitImages) {
+    const image = await captureImage(layout, layout.pages[0], format, layout.scale);
+    checkAborted(progress);
+    progress?.onPage(1, 1);
+    return image;
   }
-  return withExportPage(content, IMAGE_WIDTH, 36, options, async body => {
-    const height = Math.ceil(body.getBoundingClientRect().height);
-    try {
-      progress?.onPage(0, 1);
-      const image = await captureImage(captureDocument(body), format, IMAGE_WIDTH, height, height, scale, background);
-      checkAborted(progress);
-      progress?.onPage(1, 1);
-      return image;
-    } catch (error) {
-      if (error instanceof ExportError && error.code === 'document-too-large') {
-        throw new ExportError('document-too-large', '单张图片超出尺寸上限。请降低清晰度或选择分段图片（ZIP）。');
-      }
-      throw error;
+  const files: Record<string, Uint8Array> = {};
+  let payloadBytes = 0;
+  for (const [index, page] of layout.pages.entries()) {
+    checkAborted(progress);
+    const image = await captureImage(layout, page, format, layout.scale);
+    checkAborted(progress);
+    payloadBytes += image.length;
+    if (payloadBytes > MAX_OUTPUT_BYTES) {
+      throw new ExportError('document-too-large', '分段图片超过 64 MiB。请选择较低清晰度，或拆分文档。');
     }
-  }, undefined, progress?.signal);
+    files[`page-${String(index + 1).padStart(3, '0')}.${format}`] = image;
+    progress?.onPage(index + 1, layout.pages.length);
+  }
+  return zipSync(files, { level: 0 });
 }
 
 function splitTextRuns(body: HTMLElement, pages: readonly Page[], layout: ReturnType<typeof pdfLayout>) {
@@ -329,7 +341,7 @@ function splitTextRuns(body: HTMLElement, pages: readonly Page[], layout: Return
   const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
   const layers: PdfText[][] = pages.map(() => []);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (!node.textContent?.trim() || node.parentElement?.closest('annotation, annotation-xml')) continue;
+    if (node.parentElement?.closest('annotation, annotation-xml')) continue;
     const text = (node as Text).data;
     const rect = (start: number, end: number) => {
       range.setStart(node, start);
@@ -338,6 +350,7 @@ function splitTextRuns(body: HTMLElement, pages: readonly Page[], layout: Return
     };
     range.selectNodeContents(node);
     const rectangles = Array.from(range.getClientRects()).filter(box => box.width > 0 && box.height > 0);
+    if (rectangles.length === 0) continue;
     const add = (value: string, box: DOMRect) => {
       if (!value || !box.width || !box.height) return;
       const y = box.top - bodyBounds.top + box.height / 2;
@@ -374,18 +387,22 @@ function splitTextRuns(body: HTMLElement, pages: readonly Page[], layout: Return
   return layers;
 }
 
-export async function previewPdfLayout(content: ExportContent, options: Readonly<ExportOptions>, signal: AbortSignal) {
+export async function previewRenderedLayout(
+  format: 'pdf' | RasterFormat,
+  content: ExportContent,
+  options: Readonly<ExportOptions>,
+  signal: AbortSignal,
+) {
+  if (format !== 'pdf') return prepareImageLayout(content, options, signal);
   const layout = pdfLayout(options);
-  return withExportPage(content, layout.width, 0, options, async body => {
+  return withExportPage(content, layout.width, 0, options, body => {
     const pages = pageCuts(body, layout.pageHeight, MAX_PDF_PAGES);
-    return {
-      ...layout, pages, markup: captureDocument(body), background: exportBackground(options),
-      documentHeight: Math.ceil(body.getBoundingClientRect().height),
-    };
+    return { ...layout, ...rasterLayout(body, layout.width, pages, exportBackground(options)), kind: 'pdf' as const };
   }, layout.pageHeight - 8, signal);
 }
 
-export async function previewPdfPage(layout: Awaited<ReturnType<typeof previewPdfLayout>>, index: number, signal: AbortSignal) {
+export async function previewRenderedPage(layout: RasterLayout, index: number, signal: AbortSignal) {
+  signal.throwIfAborted();
   const page = layout.pages[index];
   const canvas = await capture(layout.markup, layout.width, layout.documentHeight, page.height, 1, layout.background, page.top);
   try {
@@ -409,14 +426,13 @@ async function renderPdf(
     const pdf = await createPdf(layout.widthMm, layout.heightMm, options?.title?.trim() || content.title);
     const background = exportBackground(options);
     const rgb = [1, 3, 5].map(index => Number.parseInt(background.slice(index, index + 2), 16) / 255) as [number, number, number];
-    const markup = captureDocument(body);
-    const documentHeight = Math.ceil(body.getBoundingClientRect().height);
+    const raster = rasterLayout(body, layout.width, cuts, background);
     const text = splitTextRuns(body, cuts, layout);
     let imageBytes = 0;
     progress?.onPage(0, cuts.length);
     for (const [index, page] of cuts.entries()) {
       checkAborted(progress);
-      const image = await captureImage(markup, 'jpg', layout.width, documentHeight, page.height, scale, background, page.top);
+      const image = await captureImage(raster, page, 'jpg', scale);
       checkAborted(progress);
       imageBytes += image.length;
       if (imageBytes > MAX_OUTPUT_BYTES) throw new ExportError('document-too-large', 'PDF 导出超过 64 MiB。请选择较低清晰度，或拆分文档。');

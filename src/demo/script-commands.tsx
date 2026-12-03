@@ -5,11 +5,11 @@ import {
 } from '../core/plugins/script-command.ts';
 import {
   getScriptPlugin, listScriptPlugins, setScriptPluginEnabled, subscribeToScriptPlugins,
-  type ScriptPluginRecord,
+  type ScriptPluginInventory, type ScriptPluginRecord,
 } from '../core/plugins/script-store.ts';
 
 export function useScriptPlugins() {
-  const [records, setRecords] = useState<ScriptPluginRecord[]>([]);
+  const [inventory, setInventory] = useState<ScriptPluginInventory>({ records: [], invalidKeys: [] });
   const [error, setError] = useState('');
   useEffect(() => {
     let active = true;
@@ -18,11 +18,10 @@ export function useScriptPlugins() {
       const id = ++request;
       void listScriptPlugins().then(result => {
         if (!active || id !== request) return;
-        setRecords(result);
+        setInventory(result);
         setError('');
       }, () => {
         if (!active || id !== request) return;
-        setRecords([]);
         setError('无法读取本地命令插件。');
       });
     }
@@ -30,7 +29,7 @@ export function useScriptPlugins() {
     refresh();
     return () => { active = false; unsubscribe(); };
   }, []);
-  return { records, error };
+  return { ...inventory, error };
 }
 
 export interface ScriptRunEntry {

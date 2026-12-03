@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { previewPdfLayout } from '../core/export/raster-export.ts';
+import type { previewRenderedLayout } from '../core/export/raster-export.ts';
 import {
   exportFilename, exportHtmlPage, prepareExportContent, saveExportArtifact,
   type DocumentSnapshot, type ExportContent, type ExportFormat, type ExportOptions,
@@ -14,6 +14,7 @@ const FORMAT_DESCRIPTIONS: Record<ExportFormat, string> = {
   png: '保留细节的无损图片。',
   jpg: '体积较小的压缩图片。',
 };
+type RenderedLayout = Awaited<ReturnType<typeof previewRenderedLayout>>;
 
 interface ExportDialogProps {
   readonly snapshot: DocumentSnapshot;
@@ -50,11 +51,16 @@ export function ExportDialog({ snapshot, formats = FORMATS, onClose, onSaved }: 
   const hasContent = Boolean(prepared?.body.trim());
   const options = useMemo(() => ({ title, background, scale, paper, orientation, marginMm, splitImages }),
     [title, background, scale, paper, orientation, marginMm, splitImages]);
-  const [pagination, setPagination] = useState<{ options: typeof options; layout: Awaited<ReturnType<typeof previewPdfLayout>> }>();
-  const layout = format === 'pdf' && pagination?.options === options ? pagination.layout : undefined;
+  const [rendered, setRendered] = useState<{
+    format: Exclude<ExportFormat, 'html'>; content: ExportContent; options: typeof options; layout: RenderedLayout;
+  }>();
+  const layout = rendered && rendered.format === format && rendered.content === prepared && rendered.options === options
+    ? rendered.layout : undefined;
   const [requestedPage, setRequestedPage] = useState(0);
   const currentPage = layout ? Math.min(requestedPage, layout.pages.length - 1) : 0;
-  const [pageImage, setPageImage] = useState<{ layout: NonNullable<typeof layout>; index: number; url: string }>();
+  const [pageImage, setPageImage] = useState<{ layout: RenderedLayout; index: number; url: string }>();
+  const paged = format === 'pdf' || (imageFormat && splitImages);
+  const pageLabel = format === 'pdf' ? '页' : '段';
 
   useEffect(() => {
     const dialog = ref.current;
@@ -77,20 +83,20 @@ export function ExportDialog({ snapshot, formats = FORMATS, onClose, onSaved }: 
   }, [snapshot]);
 
   const preview = useMemo(() =>
-    format !== 'pdf' && prepared && hasContent ? exportHtmlPage(prepared, { title, background }, true) : '',
+    format === 'html' && prepared && hasContent ? exportHtmlPage(prepared, { title, background }, true) : '',
   [format, prepared, hasContent, title, background]);
 
   useEffect(() => {
     setPreviewError('');
-    if (format !== 'pdf' || !prepared || !hasContent || busy) return;
+    if (!format || format === 'html' || !prepared || !hasContent || busy) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       void import('../core/export/raster-export.ts')
-        .then(module => module.previewPdfLayout(prepared, options, controller.signal))
+        .then(module => module.previewRenderedLayout(format, prepared, options, controller.signal))
         .then(result => {
-          if (!controller.signal.aborted) setPagination({ options, layout: result });
+          if (!controller.signal.aborted) setRendered({ format, content: prepared, options, layout: result });
         }, failure => {
-          if (!controller.signal.aborted) setPreviewError(failure instanceof Error ? failure.message : '无法准备分页预览。');
+          if (!controller.signal.aborted) setPreviewError(failure instanceof Error ? failure.message : '无法准备导出预览。');
         });
     }, 180);
     return () => {
@@ -101,16 +107,17 @@ export function ExportDialog({ snapshot, formats = FORMATS, onClose, onSaved }: 
 
   useEffect(() => {
     if (!layout) return;
+    setPreviewError('');
     const controller = new AbortController();
     let url: string | undefined;
     void import('../core/export/raster-export.ts')
-      .then(module => module.previewPdfPage(layout, currentPage, controller.signal))
+      .then(module => module.previewRenderedPage(layout, currentPage, controller.signal))
       .then(blob => {
         if (controller.signal.aborted) return;
         url = URL.createObjectURL(blob);
         setPageImage({ layout, index: currentPage, url });
       }, failure => {
-        if (!controller.signal.aborted) setPreviewError(failure instanceof Error ? failure.message : '无法显示此页。');
+        if (!controller.signal.aborted) setPreviewError(failure instanceof Error ? failure.message : '无法显示导出预览。');
       });
     return () => {
       controller.abort();
@@ -175,7 +182,10 @@ export function ExportDialog({ snapshot, formats = FORMATS, onClose, onSaved }: 
               <legend>导出格式</legend>
               {format && <div className="export-format-choices">
                 {formats.map(item => <label key={item}>
-                  <input name="format" type="radio" value={item} checked={item === format} onChange={() => setFormat(item)} />
+                  <input name="format" type="radio" value={item} checked={item === format} onChange={() => {
+                    setFormat(item);
+                    setRequestedPage(0);
+                  }} />
                   <span>{item.toUpperCase()}</span>
                 </label>)}
               </div>}
@@ -215,25 +225,28 @@ export function ExportDialog({ snapshot, formats = FORMATS, onClose, onSaved }: 
                 </label>
               </>}
               {imageFormat && <label className="export-checkbox export-field-wide">
-                <input type="checkbox" checked={splitImages} onChange={event => setSplitImages(event.target.checked)} />
+                <input type="checkbox" checked={splitImages} onChange={event => {
+                  setSplitImages(event.target.checked);
+                  setRequestedPage(0);
+                }} />
                 分段图片（ZIP）
               </label>}
             </fieldset>}
           </div>
           <section className="export-preview" aria-labelledby={previewTitleId}>
             <div className="export-preview-heading">
-              <h3 id={previewTitleId}>{format === 'pdf' ? '分页预览' : '内容预览'}</h3>
-              {layout && <div className="export-pages">
-                <button type="button" disabled={busy || currentPage === 0} onClick={() => setRequestedPage(currentPage - 1)}>上一页</button>
+              <h3 id={previewTitleId}>{format === 'pdf' ? '分页预览' : imageFormat ? (splitImages ? '分段预览' : '图片预览') : '内容预览'}</h3>
+              {paged && layout && <div className="export-pages">
+                <button type="button" disabled={busy || currentPage === 0} onClick={() => setRequestedPage(currentPage - 1)}>上一{pageLabel}</button>
                 <span role="status">{currentPage + 1} / {layout.pages.length}</span>
-                <button type="button" disabled={busy || currentPage + 1 === layout.pages.length} onClick={() => setRequestedPage(currentPage + 1)}>下一页</button>
+                <button type="button" disabled={busy || currentPage + 1 === layout.pages.length} onClick={() => setRequestedPage(currentPage + 1)}>下一{pageLabel}</button>
               </div>}
             </div>
-            <div className={format === 'pdf' ? 'export-paper export-paper-paged' : 'export-paper'}>
+            <div className={format === 'pdf' || imageFormat ? 'export-paper export-paper-paged' : 'export-paper'}>
               {layout && pageImage?.layout === layout && pageImage.index === currentPage
-                ? <div className="export-page" style={{ aspectRatio: `${layout.widthMm} / ${layout.heightMm}`,
-                  padding: `${layout.margin / layout.widthMm * 100}%`, background: layout.background }}>
-                  <img src={pageImage.url} alt={`第 ${currentPage + 1} 页排版`} />
+                ? <div className="export-page" style={layout.kind === 'pdf' ? { aspectRatio: `${layout.widthMm} / ${layout.heightMm}`,
+                  padding: `${layout.margin / layout.widthMm * 100}%`, background: layout.background } : undefined}>
+                  <img src={pageImage.url} alt={paged ? `第 ${currentPage + 1} ${pageLabel}排版` : '图片排版'} />
                 </div>
                 : preview ? <iframe className="export-frame" title="导出内容预览" sandbox="" srcDoc={preview} /> :
                 <div className="export-preview-placeholder">

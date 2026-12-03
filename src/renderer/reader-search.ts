@@ -4,6 +4,7 @@ export interface VisibleSearchMatch { readonly range: Range; readonly block: HTM
 export interface VisibleSearchResults { readonly matches: readonly VisibleSearchMatch[]; readonly truncated: boolean }
 export const MAX_VISIBLE_SEARCH_MATCHES = 1000;
 const SEARCH_BLOCK_SELECTOR = 'h1, h2, h3, h4, h5, h6, p, li, td, th, pre, blockquote, dl, dt, dd, details, summary';
+const SEARCH_EXCLUDED_SELECTOR = '[hidden], [aria-hidden="true"], [data-preview-chrome], button, dialog, .html-placeholder, .image-placeholder';
 interface TextSegment { readonly node: Text; readonly start: number; readonly end: number }
 interface SearchBlock { readonly block: HTMLElement; text: string; readonly segments: TextSegment[]; lastBreak: number }
 
@@ -76,14 +77,17 @@ export class VisibleSearchIndex {
     if (!query) return { matches: [], truncated: false };
     if (!this.blocks) {
       const blocks: SearchBlock[] = [];
-      const walker = document.createTreeWalker(this.article, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      const walker = document.createTreeWalker(this.article, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+        acceptNode: node => node instanceof Element && node.matches(SEARCH_EXCLUDED_SELECTOR)
+          ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+      });
       let breaks = 0;
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         if (performance.now() >= deadline) await pause();
         if (node instanceof HTMLBRElement) { breaks += 1; continue; }
         if (!(node instanceof Text) || !node.data) continue;
         const parent = node.parentElement;
-        if (!parent || parent.closest('[hidden], [aria-hidden="true"], .html-placeholder') || hiddenByClosedDetails(parent)) continue;
+        if (!parent || hiddenByClosedDetails(parent)) continue;
         const geometry = document.createRange();
         geometry.selectNodeContents(node);
         if (!geometry.getClientRects().length) continue;

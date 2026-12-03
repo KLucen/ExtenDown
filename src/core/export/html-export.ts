@@ -187,8 +187,10 @@ export function exportBackground(options?: Readonly<ExportOptions>): string {
 export function exportHtmlPage(content: ExportContent, options?: Readonly<ExportOptions>, preview = false): string {
   const title = options?.title?.trim() || content.title;
   const background = exportBackground(options);
-  const css = `${EXPORT_CSS}\n${READING_EXTENSION_CSS}\n:root{--surface:${background}} pre{white-space:pre-wrap;overflow-wrap:anywhere} th,td{overflow-wrap:anywhere} .extendown-export{display:flow-root;overflow-wrap:anywhere} .extendown-export>:first-child{margin-top:0}${preview ? ' a{pointer-events:none}' : ''}`;
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>${escapeText(title)}</title><style>${css}</style></head><body><main class="extendown-export" data-revision="${content.revision}">${content.body}</main></body></html>`;
+  // The serializer escapes markup in values and writes attributes with double quotes.
+  const body = preview ? content.body.replace(/<a(?=[\s>])[^>]*>/gu, tag => tag.replace(/ href="[^"]*"/u, '')) : content.body;
+  const css = `${EXPORT_CSS}\n${READING_EXTENSION_CSS}\n:root{--surface:${background}} pre{white-space:pre-wrap;overflow-wrap:anywhere} th,td{overflow-wrap:anywhere} .extendown-export{display:flow-root;overflow-wrap:anywhere} .extendown-export>:first-child{margin-top:0}`;
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>${escapeText(title)}</title><style>${css}</style></head><body><main class="extendown-export" data-revision="${content.revision}">${body}</main></body></html>`;
 }
 
 export function renderOfflineHtml(snapshot: Readonly<DocumentSnapshot>, options?: Readonly<ExportOptions>): string {

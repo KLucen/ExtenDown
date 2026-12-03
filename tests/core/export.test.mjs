@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { exporterFor, exportHtml, renderOfflineHtml } from '../../src/core/export/index.ts';
+import { exporterFor, exportHtml, exportHtmlPage, prepareExportContent, renderOfflineHtml } from '../../src/core/export/index.ts';
 import { planPdfPages, rasterDimensions } from '../../src/core/export/raster-export.ts';
 
 const snapshot = (source, revision = 7) => ({
@@ -101,4 +101,16 @@ test('offline HTML preserves in-document anchors and leaves relative links inert
   assert.match(html, /href="#%E4%B8%AD%E6%96%87%E6%A0%87%E9%A2%98">去这里/);
   assert.match(html, /<a>另一个文档<\/a>/);
   assert.match(html, /href="https:\/\/example\.invalid\/path">外部/);
+});
+
+test('HTML preview makes links inert without changing the saved document', async () => {
+  const source = snapshot('# Heading\n\n[Local](#heading) · [External](https://example.invalid/ "External title")\n\n`<a href="example">literal code</a>`');
+  const content = await prepareExportContent(source);
+  const preview = exportHtmlPage(content, undefined, true);
+  const saved = exportHtmlPage(content);
+  assert.doesNotMatch(preview, /<a\b[^>]*\bhref=/u);
+  assert.match(preview, /<a>Local<\/a> · <a title="External title">External<\/a>/u);
+  assert.match(preview, /&lt;a href="example"&gt;literal code&lt;\/a&gt;/u);
+  assert.match(saved, /<a href="#heading">Local<\/a>/u);
+  assert.match(saved, /<a href="https:\/\/example\.invalid\/" title="External title">External<\/a>/u);
 });

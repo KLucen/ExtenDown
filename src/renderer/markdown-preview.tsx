@@ -1,4 +1,4 @@
-import { Children, createContext, createElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Children, createContext, createElement, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentProps, ReactNode } from 'react';
 import type { Components, ExtraProps } from 'react-markdown';
 import type { Element, Root } from 'hast';
@@ -56,7 +56,7 @@ interface PreviewSnapshot {
 
 export interface PreviewEditing extends PreviewVersion {
   readonly writable: boolean;
-  readonly current: boolean;
+  readonly isCurrent: () => boolean;
   readonly onEdit: (request: PreviewRangeEdit) => PreviewSnapshot | null;
   readonly onOpenSource: (range: PreviewSourceRange) => boolean;
   readonly shortcuts?: ShortcutOverrides;
@@ -309,14 +309,16 @@ function exactPreviewText(node: Element | undefined, expected: string | undefine
   return rendered === expected ? expected : undefined;
 }
 
-function previewDiagrams(tree: Root): ReadonlyMap<Element, string> {
-  const diagrams = new Map<Element, string>();
+function previewDiagrams(tree: Root): ReadonlyMap<number, string> {
+  // Preview anchors copy the rendered elements while keeping their source positions.
+  const diagrams = new Map<number, string>();
   function visit(parent: Root | Element) {
     for (const child of parent.children) {
       if (diagrams.size >= MAX_MERMAID_DIAGRAMS) return;
       if (child.type !== 'element') continue;
       const source = mermaidSource(child);
-      if (source) diagrams.set(child, source);
+      const offset = child.position?.start.offset;
+      if (source && offset !== undefined) diagrams.set(offset, source);
       else visit(child);
     }
   }
@@ -359,7 +361,7 @@ function openablePreviewLink(href?: string): href is string {
   }
 }
 
-export function MarkdownPreview({ source, extensions, highlightCode = true, resolveImage, onOpenLink, editing }: ReadingOptions & {
+export const MarkdownPreview = memo(function MarkdownPreview({ source, extensions, highlightCode = true, resolveImage, onOpenLink, editing }: ReadingOptions & {
   readonly source: string;
   readonly resolveImage?: ImageResolver;
   readonly onOpenLink?: (reference: string) => void;
@@ -479,11 +481,11 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     if (!activeEdit || activeOffset === undefined || offset <= activeOffset) return 0;
     return activeEdit.accepted.source.length - activeEdit.source.length;
   };
-  const ready = Boolean(editing?.writable && editing.current && !activeText && !activeTable && !activeCell);
-  const canEditSelection = () => Boolean(authority.current?.writable && authority.current.current && !activeTable &&
+  const ready = Boolean(editing?.writable && !activeText && !activeTable && !activeCell);
+  const canEditSelection = () => Boolean(authority.current?.writable && authority.current.isCurrent() && !activeTable &&
     !activity.current.has('composing') && !activity.current.has('committing') && !activity.current.has('draft'));
   const selectionTarget = (selected: PreviewTextSelection): PreviewCommandTarget | undefined => {
-    if (!editing?.current) return;
+    if (!editing?.isCurrent()) return;
     const accepted = activeEdit?.accepted;
     const blockStart = selected.blockStart;
     const activeElement = selected.editElement;
@@ -501,7 +503,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
   };
   const targetCurrent = (target: PreviewCommandTarget) => {
     const current = authority.current;
-    return current?.documentKey === target.version.documentKey && current.revision === target.version.revision;
+    return current?.documentKey === target.version.documentKey && current.revision === target.version.revision && current.isCurrent();
   };
   const applySelectionPatch = (patch: SourcePatch, target: PreviewCommandTarget) => {
     if (!targetCurrent(target) || !canEditSelection()) return false;
@@ -603,7 +605,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
   const currentBlockMenu = blockMenu && ready && blockMenu.version.documentKey === editing?.documentKey &&
     blockMenu.version.revision === editing?.revision ? blockMenu : undefined;
   const openBlockMenu = (target: EventTarget, position?: { x: number; y: number }) => {
-    if (!editing || !ready || !(target instanceof Element)) return false;
+    if (!editing?.isCurrent() || !ready || !(target instanceof Element)) return false;
     const anchor = target.closest<HTMLElement | MathMLElement>('[data-preview-table], [data-preview-equation]');
     if (!anchor || !article.current?.contains(anchor)) return false;
     const tableOffset = anchor.getAttribute('data-preview-table');
@@ -624,7 +626,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     return true;
   };
   const startCell = (cell: EditablePreviewCell, initialCaret?: number) => {
-    if (!editing || !ready) return;
+    if (!editing?.isCurrent() || !ready) return;
     setFeedback(undefined);
     setActiveCell({ cell, initialCaret, source, documentKey: editing.documentKey, revision: editing.revision,
       accepted: { source, revision: editing.revision, cell },
@@ -641,7 +643,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
   };
   useLayoutEffect(startPressedCell);
   const startText = (offset: number, initialCaret?: number) => {
-    if (!editing || !ready) return;
+    if (!editing?.isCurrent() || !ready) return;
     const leaf = edits?.leaves.get(offset);
     setFeedback(undefined);
     setActiveText({ offset, initialCaret, source, documentKey: editing.documentKey, revision: editing.revision,
@@ -824,13 +826,13 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
       th: ({ node, children, ...props }) => <th {...props}><PreviewCell>{children}</PreviewCell></th>,
       td: ({ node, children, ...props }) => <td {...props}><PreviewCell>{children}</PreviewCell></td>,
       pre: ({ node, children, ...props }) => {
-        const diagram = node ? diagrams?.get(node) : undefined;
         const offset = node?.position?.start.offset;
         const block = offset === undefined ? undefined : markdownCode.get(offset);
         const codeProps = { ...props, tabIndex: 0, 'aria-label': '代码块，可水平滚动' };
         if (!block) return <pre {...codeProps} {...equationMenuTarget(offset, true)}>{children}</pre>;
+        const diagram = offset === undefined ? undefined : diagrams.get(offset);
         return <PreviewCodeBlock {...codeProps} language={block.language} code={block.value} diagram={diagram}
-          diagramLimited={Boolean(!diagram && diagrams?.size === MAX_MERMAID_DIAGRAMS && node && mermaidSource(node))}>
+          diagramLimited={Boolean(!diagram && diagrams.size === MAX_MERMAID_DIAGRAMS && node && mermaidSource(node))}>
           {children}
         </PreviewCodeBlock>;
       },
@@ -921,16 +923,16 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
         if (cellPress.current?.pointerId === event.pointerId) cellPress.current = null;
         if (textPress.current?.pointerId === event.pointerId) textPress.current = null;
       }}>
-      {feedback && <div className="preview-edit-feedback" role="status">
+      {feedback && <div className="preview-edit-feedback" role="status" data-preview-chrome>
         <p>{feedback.reason}</p>
         {feedback.draft !== undefined && <textarea readOnly aria-label="未应用的正文" value={feedback.draft} />}
         <button type="button" onClick={() => setFeedback(undefined)}>关闭提示</button>
       </div>}
-      {projection.unsupportedExtensions.length > 0 && <p className="preview-note" role="note">
+      {projection.unsupportedExtensions.length > 0 && <p className="preview-note" role="note" data-preview-chrome>
         以下扩展以文本显示：{projection.unsupportedExtensions.map(extension => extensionLabels[extension]).join('、')}
       </p>}
       {frontmatter && <details className="preview-frontmatter">
-        <summary>文档元数据（YAML）</summary>
+        <summary data-preview-chrome>文档元数据（YAML）</summary>
         <pre tabIndex={0} aria-label="YAML 元数据"><code>{frontmatter.value}</code></pre>
       </details>}
       <PreviewEditContext.Provider value={controls}>
@@ -954,6 +956,7 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
         }
       }}
       onOpenTable={table => {
+        if (!editing?.isCurrent()) return;
         setFeedback(undefined);
         setActiveTable({ table, version: currentBlockMenu.version });
       }} />}
@@ -963,4 +966,4 @@ export function MarkdownPreview({ source, extensions, highlightCode = true, reso
     {linkTarget && <PreviewLinkDialog onClose={() => setLinkTarget(undefined)}
       onApply={destination => formatSelection('format.link', linkTarget, destination)} />}
   </>;
-}
+});

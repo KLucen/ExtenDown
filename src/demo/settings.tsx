@@ -13,7 +13,7 @@ import { MAX_PLUGIN_PACKAGE_BYTES, readPluginPackage } from '../core/plugins/plu
 import { deleteMascotAtlas, getMascotAtlas, putMascotAtlas } from '../core/plugins/mascot-store.ts';
 import type { ThemeCompanionMode } from './theme-companion';
 import {
-  getScriptPlugin, installScriptPlugin, rollbackScriptPlugin, setScriptPluginEnabled, uninstallScriptPlugin,
+  getScriptPlugin, installScriptPlugin, removeInvalidScriptPlugin, rollbackScriptPlugin, setScriptPluginEnabled, uninstallScriptPlugin,
   type ScriptPluginRecord,
 } from '../core/plugins/script-store.ts';
 import { permissionDescriptions, type useScriptPlugins } from './script-commands';
@@ -594,6 +594,27 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
     }
   }
 
+  async function removeCorruptScript(key: IDBValidKey) {
+    const name = typeof key === 'string' ? key : '未知插件';
+    if (!await confirmation.confirm({
+      title: '移除损坏的插件记录',
+      description: `移除「${name}」的本地记录。之后可安装插件包来恢复使用。`,
+      confirmLabel: '移除记录',
+      variant: 'danger',
+    })) return;
+    setPackageBusy(true);
+    setError('');
+    setStatus('');
+    try {
+      await removeInvalidScriptPlugin(key);
+      setStatus(`已移除损坏的插件记录「${name}」。`);
+    } catch (reason) {
+      setError(errorMessage(reason, '无法移除损坏的插件记录。'));
+    } finally {
+      setPackageBusy(false);
+    }
+  }
+
   async function defaults() {
     setError('');
     try { setStatus((await launchDefaults()).message); }
@@ -771,6 +792,15 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
         </div>;
       })}
       {scripts.error && <p role="alert" className="error">{scripts.error}</p>}
+      {scripts.invalidKeys.map((key, index) => {
+        const name = typeof key === 'string' ? key : '未知插件';
+        return <div className="script-plugin" key={`invalid-plugin-${index}`}>
+          <strong>{name}</strong>
+          <small role="status">命令插件 · 记录损坏</small>
+          <button type="button" className="setting-action" disabled={packageBusy}
+            aria-label={`移除损坏记录 ${name}`} onClick={() => void removeCorruptScript(key)}>移除损坏记录</button>
+        </div>;
+      })}
       {visibleScripts.map(record => {
         const { id, name, version } = record.current.manifest;
         const candidate = catalogCommands.get(id);

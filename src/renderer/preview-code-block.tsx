@@ -7,9 +7,11 @@ interface PreviewCodeBlockProps extends ComponentProps<'pre'> {
   readonly code: string;
   readonly diagram?: string;
   readonly diagramLimited: boolean;
+  readonly 'data-preview-anchor'?: number;
 }
 
-export function PreviewCodeBlock({ language, code, diagram, diagramLimited, children, ...props }: PreviewCodeBlockProps) {
+export function PreviewCodeBlock({ language, code, diagram, diagramLimited, children,
+  'data-preview-anchor': previewAnchor, ...props }: PreviewCodeBlockProps) {
   const blockId = useId();
   const modalTitleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -42,8 +44,9 @@ export function PreviewCodeBlock({ language, code, diagram, diagramLimited, chil
       setCopyStatus('复制失败');
     }
   };
-  return <figure className="preview-code-card">
-    <figcaption className="preview-code-header">
+  return <figure className="preview-code-card" data-preview-anchor={diagram ? previewAnchor : undefined}
+    tabIndex={result?.url ? props.tabIndex : undefined}>
+    <figcaption className="preview-code-header" data-preview-chrome>
       <span>{language ?? '代码'}</span>
       <button type="button" onClick={() => void copy()}>{diagram ? '复制图表源码' : '复制代码'}</button>
       <span className="preview-copy-status" role="status">{copyStatus}</span>
@@ -54,10 +57,10 @@ export function PreviewCodeBlock({ language, code, diagram, diagramLimited, chil
     </figcaption>
     <div id={blockId} hidden={folded}>
       {result?.url ? <img className="mermaid-diagram" src={result.url} alt="Mermaid 图表" /> : <>
-        {(result || diagramLimited) && <small className="preview-note">
+        {(result || diagramLimited) && <small className="preview-note" data-preview-chrome>
           {diagramLimited ? '已达到当前预览的图表数量上限。' : 'Mermaid 图表无法渲染，已显示源码。'}
         </small>}
-        <pre {...props}>{children}</pre>
+        <pre {...props} data-preview-anchor={diagram ? undefined : previewAnchor}>{children}</pre>
       </>}
     </div>
     {result?.url && <dialog ref={dialog} className="preview-diagram-dialog" aria-labelledby={modalTitleId}>

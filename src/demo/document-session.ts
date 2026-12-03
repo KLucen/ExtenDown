@@ -30,8 +30,9 @@ export interface DocumentView extends Omit<NativeDocument, 'documentId'> {
 
 export interface RecentDocument { id: string; name: string; path: string }
 export interface RecoveryDraft { id: string; name: string; path: string | null }
-export interface WorkspaceLocation { documentId: string; line: number }
+export interface WorkspaceLocation { documentId: string; line: number; searchPreview?: string | null }
 interface WorkspaceDocumentLink { workspaceId: string; relative: string; source: string | null }
+interface WorkspaceRename { relative: string; draftUpdateFailed: boolean }
 export type WorkspaceDiskStatus = 'unchanged' | 'changed' | 'missing';
 export type UniformLineEnding = 'lf' | 'crlf';
 type CloseChoice = 'keep' | 'discard';
@@ -54,6 +55,7 @@ const ERRORS: Record<string, string> = {
   'invalid-line-ending': '请选择 LF 或 CRLF 换行格式。',
   'line-endings-not-mixed': '当前文档已使用统一的换行格式。',
   'save-failed': '无法写入文件，请检查目标是否可写。',
+  'save-backup-retained': '替换文件失败。原文件已保留在同一文件夹的 .extendown-save-backup-* 目录中。',
   'draft-already-open': '这份草稿已在一个窗口中打开。请先关闭该窗口。',
   'draft-not-found': '找不到这份恢复草稿。',
   'draft-write-failed': '无法保存恢复草稿。请检查应用数据目录的写入权限。',
@@ -373,8 +375,17 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
         documentId: view.documentId || null, source: snapshot, revision: view.revision,
       });
       if (!saved) return;
-      setView(previous => ({ ...previous, ...saved, initialSource: markdownToEditorText(saved.source) }));
-      if (editVersion.current === version) setDraftDirty(false);
+      const initialSource = markdownToEditorText(saved.source);
+      setView(previous => ({ ...previous, ...saved, initialSource }));
+      if (editVersion.current === version) {
+        if (initialSource !== snapshot) {
+          editVersion.current += 1;
+          setSource(initialSource);
+          const { start, end, direction } = surface.current?.selection() ?? selection;
+          setSelection({ start: Math.min(start, initialSource.length), end: Math.min(end, initialSource.length), direction });
+        }
+        setDraftDirty(false);
+      }
       setConflict(false);
       setNotice('已保存 ' + saved.name);
       await refreshLists();
@@ -397,14 +408,15 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
       : ERRORS['external-change']);
   }
 
-  async function openWorkspaceFile(workspaceId: string, relative: string, newWindow = false, line?: number) {
-    const request = () => invoke<NativeDocument | null>('workspace_open', { workspaceId, relative, newWindow, line });
+  async function openWorkspaceFile(workspaceId: string, relative: string, newWindow = false, line?: number, searchPreview?: string) {
+    const position = line === undefined ? undefined : { line, searchPreview };
+    const request = () => invoke<NativeDocument | null>('workspace_open', { workspaceId, relative, newWindow, position });
     if (newWindow) {
       await perform(request, '无法在新窗口打开文档。');
     } else {
       await replace(async () => {
         const opened = await request();
-        if (opened && line !== undefined) setWorkspaceLocation({ documentId: opened.documentId, line });
+        if (opened && position) setWorkspaceLocation({ documentId: opened.documentId, ...position });
         return opened;
       });
     }
@@ -434,8 +446,9 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
           documentId: view.documentId, source: surface.current?.text() ?? source, revision: view.revision,
         });
       }
-      await invoke('workspace_rename', { workspaceId, relative, name });
-      return true;
+      const renamed = await invoke<WorkspaceRename>('workspace_rename', { workspaceId, relative, name });
+      if (renamed.draftUpdateFailed) setNotice('项目已重命名，部分恢复草稿仍关联原路径。');
+      return renamed.relative;
     }, '无法重命名项目。');
   }
 

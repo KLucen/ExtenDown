@@ -61,3 +61,27 @@ export function offsetAtLine(source: string, line: number): number {
   }
   return offset;
 }
+
+export function workspaceSearchOffset(source: string, initialSource: string, line: number, preview: string): number | null {
+  if (!preview) return null;
+  const mayBeTruncated = [...preview].length === 180;
+  const matches = (text: string) => {
+    const trimmed = text.trim();
+    return mayBeTruncated ? trimmed.startsWith(preview) : trimmed === preview;
+  };
+  if (source === initialSource) {
+    const offset = offsetAtLine(source, line);
+    const next = source.indexOf('\n', offset);
+    if (matches(source.slice(offset, next < 0 ? undefined : next))) return offset;
+  }
+  let offset = 0;
+  let match: number | null = null;
+  for (const text of source.split('\n')) {
+    if (matches(text)) {
+      if (match !== null) return null;
+      match = offset;
+    }
+    offset += text.length + 1;
+  }
+  return match;
+}

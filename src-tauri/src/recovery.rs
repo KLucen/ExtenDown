@@ -1,6 +1,6 @@
 use crate::document::{
-    CommandResult, DocumentSession, MAX_DOCUMENT_BYTES, MarkdownFormat, bounded_read, filename,
-    publish,
+    CommandResult, DocumentSession, LineEnding, MAX_DOCUMENT_BYTES, MarkdownFormat, bounded_read,
+    filename, publish, relocated_path, serialize_draft,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -31,6 +31,8 @@ pub struct RecoveryDraft {
     pub path: Option<PathBuf>,
     pub source: String,
     pub format: MarkdownFormat,
+    #[serde(default)]
+    preferred_line_ending: Option<LineEnding>,
     baseline: [u8; 32],
 }
 
@@ -50,11 +52,16 @@ impl RecoveryDraft {
             path: document.path.clone(),
             source,
             format: document.format,
+            preferred_line_ending: Some(session.preferred_line_ending),
             baseline: session.baseline,
         };
         fs::create_dir_all(directory).map_err(|_| "draft-write-failed")?;
-        let path = draft_path(directory, &draft.id)?;
-        let bytes = serde_json::to_vec(&draft).map_err(|_| "draft-write-failed")?;
+        draft.persist(directory)
+    }
+
+    fn persist(&self, directory: &Path) -> CommandResult<()> {
+        let path = draft_path(directory, &self.id)?;
+        let bytes = serde_json::to_vec(self).map_err(|_| "draft-write-failed")?;
         publish(&path, &bytes, path.is_file(), || Ok(())).map_err(|_| "draft-write-failed")
     }
 
@@ -107,13 +114,58 @@ impl RecoveryDraft {
         } else {
             None
         };
-        let (source, format) = crate::document::serialize_draft(&self.source, self.format)?;
+        let line_ending = self
+            .preferred_line_ending
+            .unwrap_or(self.format.line_ending);
+        let (source, format) = serialize_draft(
+            &self.source,
+            MarkdownFormat {
+                line_ending,
+                ..self.format
+            },
+        )?;
         session.document.document_id = self.id;
         session.document.name = self.name;
         session.document.source = source;
         session.document.format = format;
         session.document.recovered = true;
+        session.preferred_line_ending = line_ending;
         Ok(session)
+    }
+
+    pub fn retarget(directory: &Path, original: &Path, target: &Path) -> CommandResult<()> {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err("draft-write-failed"),
+        };
+        let mut result = Ok(());
+        for entry in entries {
+            let Ok(entry) = entry else {
+                result = Err("draft-write-failed");
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            let Ok(mut draft) = Self::read(directory, id) else {
+                continue;
+            };
+            let Some(path) = draft
+                .path
+                .as_deref()
+                .and_then(|path| relocated_path(path, original, target))
+            else {
+                continue;
+            };
+            draft.name = filename(&path);
+            draft.path = Some(path);
+            if draft.persist(directory).is_err() {
+                result = Err("draft-write-failed");
+            }
+        }
+        result
     }
 
     pub fn discard(directory: &Path, id: &str) -> CommandResult<()> {
@@ -167,14 +219,10 @@ pub fn retarget_recent(directory: &Path, original: &Path, target: &Path) -> Comm
     let mut entries = recent(directory);
     let mut changed = false;
     for entry in &mut entries {
-        let Ok(suffix) = entry.path.strip_prefix(original) else {
+        let Some(path) = relocated_path(&entry.path, original, target) else {
             continue;
         };
-        entry.path = if suffix.as_os_str().is_empty() {
-            target.to_owned()
-        } else {
-            target.join(suffix)
-        };
+        entry.path = path;
         entry.name = filename(&entry.path);
         changed = true;
     }
@@ -237,6 +285,65 @@ mod tests {
         assert!(detached.document.path.is_none());
         assert_eq!(detached.document.source, "# Restored\r\n");
         assert_eq!(fs::read(original).unwrap(), b"external");
+    }
+
+    #[test]
+    fn retargets_detached_drafts_after_document_and_parent_renames() {
+        let directory = tempfile::tempdir().unwrap();
+        let drafts = directory.path().join("drafts");
+        let original = directory.path().join("original");
+        fs::create_dir(&original).unwrap();
+        let source = original.join("original.md");
+        fs::write(&source, b"# Saved\r\n").unwrap();
+        let original = original.canonicalize().unwrap();
+        let source = source.canonicalize().unwrap();
+        let session = DocumentSession::open(source.clone()).unwrap();
+        let id = session.document.document_id.clone();
+        RecoveryDraft::write(&drafts, &session, "# Unsaved\n".into()).unwrap();
+        drop(session);
+
+        let renamed = original.join("renamed.md");
+        fs::rename(&source, &renamed).unwrap();
+        RecoveryDraft::retarget(&drafts, &source, &renamed).unwrap();
+        let moved = original.with_file_name("moved");
+        fs::rename(&original, &moved).unwrap();
+        RecoveryDraft::retarget(&drafts, &original, &moved).unwrap();
+
+        let recovered = RecoveryDraft::read(&drafts, &id)
+            .unwrap()
+            .restore(true)
+            .unwrap();
+        assert_eq!(
+            recovered.document.path.as_ref(),
+            Some(&moved.join("renamed.md"))
+        );
+        assert_eq!(recovered.document.name, "renamed.md");
+        assert_eq!(recovered.document.source, "# Unsaved\r\n");
+        assert_eq!(
+            recovered.document.base_source.as_deref(),
+            Some("# Saved\r\n")
+        );
+    }
+
+    #[test]
+    fn keeps_the_preferred_line_ending_when_recovering_a_single_line_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("line-ending.md");
+        fs::write(&path, b"First\r\nSecond\r\n").unwrap();
+        let path = path.canonicalize().unwrap();
+        let mut session = DocumentSession::open(path.clone()).unwrap();
+        session.save(path.clone(), "Single line", 0).unwrap();
+        let id = session.document.document_id.clone();
+        let drafts = directory.path().join("drafts");
+        RecoveryDraft::write(&drafts, &session, "Unsaved line".into()).unwrap();
+
+        let mut recovered = RecoveryDraft::read(&drafts, &id)
+            .unwrap()
+            .restore(true)
+            .unwrap();
+        assert_eq!(recovered.document.format.line_ending, LineEnding::None);
+        recovered.save(path.clone(), "New\nLines", 0).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"New\r\nLines");
     }
 
     #[test]

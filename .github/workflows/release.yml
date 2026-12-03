@@ -12,7 +12,13 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+    with:
+      checkout_ref: refs/tags/${{ inputs.tag }}
+
   windows:
+    needs: verify
     runs-on: windows-latest
     env:
       RELEASE_TAG: ${{ inputs.tag }}

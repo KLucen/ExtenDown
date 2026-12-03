@@ -31,6 +31,7 @@ import { CommandPalette, EditorSearch, useCommandShortcuts, useShortcuts } from 
 import { WorkspacePanel } from './workspace-panel';
 import { ThemeCompanion } from './theme-companion';
 import { ReadingSearch, usePreviewJump, useSplitScroll } from './preview-navigation';
+import { useReadingSnapshot } from './use-reading-snapshot';
 import './style.css';
 
 type ViewMode = 'source' | 'split' | 'preview';
@@ -89,7 +90,9 @@ function App() {
   const [exportSnapshot, setExportSnapshot] = useState<DocumentSnapshot | null>(null);
   const [convertLineEndings, setConvertLineEndings] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
-  const [searchMode, setSearchMode] = useState<'find' | 'replace' | 'reading' | null>(null);
+  const [searchMode, setSearchMode] = useState<'find' | 'replace' | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [immediateReadingRevision, setImmediateReadingRevision] = useState<number>();
   const [syncScroll, setSyncScroll] = useState(true);
   const [presentation, setPresentation] = useState(false);
   useEffect(() => {
@@ -102,11 +105,10 @@ function App() {
   const showRole = Boolean(plugins.mascot && plugins.mascotUrl && roleMode !== 'off' && !focused);
   const activeMode = focused ? 'preview' : mode;
   const revision = session.currentRevision();
-  // Preview editing uses source offsets for every direct edit. Rendering a
-  // deferred snapshot here lets CodeMirror publish one revision while the
-  // preview still exposes ranges from an older revision, which makes edits
-  // appear stale and can invalidate the block after an Enter split.
-  const previewSource = source;
+  const liveReading = useMemo(() => ({ documentKey: view.key, revision, source }), [view.key, revision, source]);
+  const readingSnapshot = useReadingSnapshot(liveReading, activeMode === 'preview' || immediateReadingRevision === revision);
+  const previewSource = readingSnapshot.source;
+  const readingCurrent = readingSnapshot === liveReading;
   const outline = useMemo(() => outlineOpen
     ? projectSourceOutline(sectionsFromSnapshot(parseMarkdownSnapshot(previewSource))) : [],
   [previewSource, outlineOpen]);
@@ -144,6 +146,11 @@ function App() {
     setMode(next);
   }
 
+  function closeSearch() {
+    setSearchMode(null);
+    setSearchQuery('');
+  }
+
   function jump(start: number, end = start, focus = true) {
     if (!session.canLeaveInput()) return;
     if (mode === 'preview') setMode('split');
@@ -178,7 +185,7 @@ function App() {
         menu.current?.removeAttribute('open');
         if (!document.querySelector('dialog[open]')) {
           setPresentation(false);
-          setSearchMode(null);
+          closeSearch();
         }
       }
     }
@@ -197,14 +204,17 @@ function App() {
     action();
   }
 
-  useSplitScroll(sourcePane, readingPane, view.key, activeMode === 'split' && syncScroll);
+  useSplitScroll(sourcePane, readingPane, view.key, activeMode === 'split' && syncScroll && readingCurrent);
   const writable = !mixed && !pending;
 
   function patchSource(patch: SourcePatch, expectedSource: string) {
-    return writable && session.canLeaveInput() && (surface.current?.applyPatch(patch, expectedSource) ?? false);
+    const applied = writable && session.canLeaveInput() && (surface.current?.applyPatch(patch, expectedSource) ?? false);
+    if (applied) setImmediateReadingRevision(session.currentRevision());
+    return applied;
   }
 
   function navigateOutline(heading: SourceOutlineSection) {
+    if (!readingCurrent || session.currentRevision() !== readingSnapshot.revision) return;
     const offset = heading.sourceOffset;
     if (activeMode !== 'preview') {
       jump(offset);
@@ -215,7 +225,7 @@ function App() {
   }
 
   function reorderOutline(from: string, to: string, placement: SectionDropPlacement) {
-    if (!writable || focused || !session.canLeaveInput()) return false;
+    if (!writable || focused || !readingCurrent || !session.canLeaveInput()) return false;
     const patch = buildSectionReorderPatch(source, Number(from), Number(to), placement);
     if (!patch?.selection) {
       session.setNotice('移动会改变当前 Markdown 结构，无法调整这两个章节的顺序。');
@@ -263,11 +273,15 @@ function App() {
     'file.save-as': () => void session.save(true), 'file.new-window': desktop ? session.newWindow : undefined,
     'file.reload': desktop && view.path ? session.reload : undefined, 'file.export': exportDocument,
     'edit.find': () => {
-      const next = activeMode === 'preview' ? 'reading' : 'find';
-      setSearchMode(next);
-      requestAnimationFrame(() => document.querySelector<HTMLInputElement>(next === 'reading' ? 'input[aria-label="查找预览文字"]' : '#editor-search-query')?.focus());
+      setSearchMode('find');
+      requestAnimationFrame(() => document.querySelector<HTMLInputElement>(
+        activeMode === 'preview' ? 'input[aria-label="查找预览文字"]' : '#editor-search-query',
+      )?.focus());
     },
-    'edit.replace': () => setSearchMode('replace'),
+    'edit.replace': () => {
+      if (activeMode === 'preview') changeMode('split');
+      setSearchMode('replace');
+    },
     'edit.undo': () => moveHistory('undo'), 'edit.redo': () => moveHistory('redo'),
     'view.source': () => changeMode('source'), 'view.split': () => changeMode('split'),
     'view.preview': () => changeMode('preview'), 'view.outline': () => setOutlineOpen(value => !value),
@@ -304,7 +318,7 @@ function App() {
   }
   const formattingSelectionAvailable = formattingSelection === 'source'
     ? activeMode !== 'preview' && selection.start !== selection.end
-    : formattingSelection === 'preview' && activeMode !== 'source';
+    : formattingSelection === 'preview' && activeMode !== 'source' && readingCurrent;
   const formattingActionsDisabled = !writable || focused || !formattingSelectionAvailable;
   function runFormattingAction(id: EditorFormattingActionId) {
     if (formattingActionsDisabled) return;
@@ -332,35 +346,49 @@ function App() {
     },
   });
 
-  function previewRangeCurrent(request: PreviewSourceRange) {
-    return String(view.key) === request.documentKey && session.currentRevision() === request.revision &&
-      session.currentSource().slice(request.from, request.to) === request.expected;
-  }
-  const editing: PreviewEditing = {
-    documentKey: String(view.key), revision,
-    current: true,
-    writable: writable && !focused,
-    shortcuts: shortcuts.overrides,
-    formatRequest: previewFormatRequest,
-    onFormatSelectionChange: updatePreviewFormattingSelection,
-    onEdit: request => {
-      if (!writable || !previewRangeCurrent(request)) return null;
-      const applied = surface.current?.applyPatch({
-        start: request.from, end: request.to, expected: request.expected, insert: request.insert, selection: request.selection,
-      }, undefined, request.typing) ?? false;
-      if (!applied) return null;
-      return { source: session.currentSource(), revision: session.currentRevision() };
-    },
-    onOpenSource: request => {
-      if (!previewRangeCurrent(request) || !session.canLeaveInput()) return false;
-      jump(request.from, request.to);
-      return true;
-    },
-    onActivityChange: (kind, active) => {
-      if (active) previewActivity.current.add(kind);
-      else previewActivity.current.delete(kind);
-    },
-  };
+  const previewAuthority = useRef({ session, jump, writable, documentKey: view.key });
+  useLayoutEffect(() => {
+    previewAuthority.current = { session, jump, writable, documentKey: view.key };
+  });
+  const openPreviewLink = useCallback((reference: string) => {
+    void previewAuthority.current.session.openPreviewLink(reference);
+  }, []);
+  const editing = useMemo<PreviewEditing>(() => {
+    function previewRangeCurrent(request: PreviewSourceRange) {
+      const live = previewAuthority.current;
+      return String(live.documentKey) === request.documentKey && live.session.currentRevision() === request.revision &&
+        live.session.currentSource().slice(request.from, request.to) === request.expected;
+    }
+    return {
+      documentKey: String(readingSnapshot.documentKey), revision: readingSnapshot.revision,
+      isCurrent: () => previewAuthority.current.session.currentRevision() === readingSnapshot.revision,
+      writable: writable && !focused,
+      shortcuts: shortcuts.overrides,
+      formatRequest: previewFormatRequest,
+      onFormatSelectionChange: updatePreviewFormattingSelection,
+      onEdit: request => {
+        const live = previewAuthority.current;
+        if (!live.writable || !previewRangeCurrent(request)) return null;
+        const applied = surface.current?.applyPatch({
+          start: request.from, end: request.to, expected: request.expected, insert: request.insert, selection: request.selection,
+        }, undefined, request.typing) ?? false;
+        if (!applied) return null;
+        const acceptedRevision = live.session.currentRevision();
+        setImmediateReadingRevision(acceptedRevision);
+        return { source: live.session.currentSource(), revision: acceptedRevision };
+      },
+      onOpenSource: request => {
+        const live = previewAuthority.current;
+        if (!previewRangeCurrent(request) || !live.session.canLeaveInput()) return false;
+        live.jump(request.from, request.to);
+        return true;
+      },
+      onActivityChange: (kind, active) => {
+        if (active) previewActivity.current.add(kind);
+        else previewActivity.current.delete(kind);
+      },
+    };
+  }, [readingSnapshot, writable, focused, shortcuts.overrides, previewFormatRequest, updatePreviewFormattingSelection]);
   return (
     <div className="app" style={plugins.style} data-dark={plugins.dark}
       data-formatting-toolbar={formattingToolbar.length > 0 || undefined}>
@@ -396,7 +424,7 @@ function App() {
               </div>}
             </div>
           </details>
-          <button type="button" onClick={() => searchMode ? setSearchMode(null) : runCommand('edit.find')} aria-expanded={Boolean(searchMode)}>查找</button>
+          <button type="button" onClick={() => searchMode ? closeSearch() : runCommand('edit.find')} aria-expanded={Boolean(searchMode)}>查找</button>
           {plugins.focusAvailable && <button type="button" aria-pressed={focused} onClick={() => {
             if (session.canLeaveInput()) setPresentation(value => !value);
           }}>专注</button>}
@@ -418,7 +446,7 @@ function App() {
         onCommand={runFormattingAction} />}
       <main className="shell" data-expanded={outlineOpen} data-presentation={focused}>
         <DocumentOutline key={view.key} open={outlineOpen} sections={outline} activeKey={activeOutlineKey}
-          reorderEnabled={writable && !focused} onNavigate={navigateOutline} onReorder={reorderOutline} />
+          reorderEnabled={writable && !focused && readingCurrent} onNavigate={navigateOutline} onReorder={reorderOutline} />
         {desktop && <WorkspacePanel open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} session={session}
           onJumpToPosition={offset => jump(offset)} />}
         <section className="document" data-theme-companion={showRole || undefined}>
@@ -438,13 +466,14 @@ function App() {
               session.setError('');
             }}>×</button>}
           </div>}
-          {searchMode === 'reading' && activeMode !== 'source'
-            ? <ReadingSearch key={view.key} documentKey={String(view.key)} source={previewSource} onClose={() => setSearchMode(null)} />
-            : searchMode && <EditorSearch mode={searchMode === 'reading' ? 'find' : searchMode} source={source} selection={selection}
+          {searchMode && (activeMode === 'preview'
+            ? <ReadingSearch key={view.key} documentKey={String(view.key)} source={previewSource}
+              query={searchQuery} onQueryChange={setSearchQuery} onClose={closeSearch} />
+            : <EditorSearch mode={searchMode} source={source} selection={selection} query={searchQuery} onQueryChange={setSearchQuery}
             readSource={session.currentSource} onSelect={(start, end) => jump(start, end, false)}
             onPatch={patchSource}
             onReplaceAll={(value, expected) => patchSource({ start: 0, end: expected.length, expected, insert: value }, expected)}
-            readOnly={!writable} onClose={() => setSearchMode(null)} onModeChange={setSearchMode} />}
+            readOnly={!writable} onClose={closeSearch} onModeChange={setSearchMode} />)}
           <div className="workspace" data-mode={activeMode}>
             <section className="pane source-pane" aria-label="源码编辑" hidden={activeMode === 'preview'} ref={sourcePane}
               onFocus={() => updateSourceFormattingSelection()}>
@@ -458,13 +487,13 @@ function App() {
                   session.setSelection(next);
                   updateSourceFormattingSelection(next);
                 }} onKeyDown={event => {
-                  if (event.key === 'Escape' && searchMode) setSearchMode(null);
+                  if (event.key === 'Escape' && searchMode) closeSearch();
                 }} onCommand={runCommand} shortcuts={shortcuts.overrides} />
             </section>
             {activeMode !== 'source' && <section className="pane preview-pane" aria-label="排版预览">
               <div className="reading-scroll" tabIndex={0} ref={readingPane}>
                 <MarkdownPreview key={view.key} source={previewSource} extensions={plugins.markdown} resolveImage={resolveImage}
-                  onOpenLink={desktop ? session.openPreviewLink : undefined}
+                  onOpenLink={desktop ? openPreviewLink : undefined}
                   editing={!focused ? editing : undefined} />
               </div>
             </section>}

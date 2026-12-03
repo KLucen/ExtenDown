@@ -1,23 +1,50 @@
 import { EditorView } from '@codemirror/view';
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import type { VisibleSearchResults } from '../renderer/reader-search';
 import { useReaderSearch } from '../renderer/use-reader-search';
 
-export function ReadingSearch({ documentKey, source, onClose }: { documentKey: string; source: string; onClose: () => void }) {
-  const [query, setQuery] = useState('');
-  const [cursor, setCursor] = useState({ query: '', index: -1 });
+function revealSearchMatch(range: Range, reading: HTMLElement) {
+  for (let container = range.startContainer.parentElement; container && reading.contains(container); container = container.parentElement) {
+    const style = getComputedStyle(container);
+    const scrollX = (style.overflowX === 'auto' || style.overflowX === 'scroll') && container.scrollWidth > container.clientWidth;
+    const scrollY = (style.overflowY === 'auto' || style.overflowY === 'scroll') && container.scrollHeight > container.clientHeight;
+    if (!scrollX && !scrollY) continue;
+    const match = Array.from(range.getClientRects()).find(rect => rect.width > 0 && rect.height > 0);
+    if (!match) return;
+    const bounds = container.getBoundingClientRect();
+    const left = bounds.left + container.clientLeft;
+    const top = bounds.top + container.clientTop;
+    if (scrollX && (match.left < left || match.right > left + container.clientWidth)) {
+      container.scrollLeft += match.left - left - Math.max(0, (container.clientWidth - match.width) / 2);
+    }
+    if (scrollY && (match.top < top || match.bottom > top + container.clientHeight)) {
+      container.scrollTop += match.top - top - Math.max(0, (container.clientHeight - match.height) / 2);
+    }
+  }
+}
+
+export function ReadingSearch({ documentKey, source, query, onQueryChange, onClose }: {
+  documentKey: string;
+  source: string;
+  query: string;
+  onQueryChange: (query: string) => void;
+  onClose: () => void;
+}) {
+  const [cursor, setCursor] = useState<{ result: VisibleSearchResults; index: number }>();
   const { result, status } = useReaderSearch(documentKey, source, true, query);
   const matches = result?.matches ?? [];
-  const selected = cursor.query === query ? cursor.index : -1;
+  const selected = cursor?.result === result ? cursor.index : -1;
   function jump(step: number) {
-    if (!matches.length) return;
+    if (!result || !matches.length) return;
     const index = selected < 0 ? step < 0 ? matches.length - 1 : 0 : (selected + step + matches.length) % matches.length;
     const { range, block } = matches[index];
-    if (!block.isConnected || !range.startContainer.isConnected) return;
+    const reading = block.closest<HTMLElement>('.reading-scroll');
+    if (!reading || !range.startContainer.isConnected) return;
     const selection = window.getSelection();
     selection?.removeAllRanges();
     selection?.addRange(range);
-    block.scrollIntoView({ block: 'center', inline: 'nearest' });
-    setCursor({ query, index });
+    revealSearchMatch(range, reading);
+    setCursor({ result, index });
   }
   return <form className="search-bar" aria-label="查找预览" onSubmit={event => { event.preventDefault(); jump(1); }}
     onKeyDown={event => {
@@ -26,7 +53,7 @@ export function ReadingSearch({ documentKey, source, onClose }: { documentKey: s
       if (event.key === 'Enter' && event.shiftKey) { event.preventDefault(); jump(-1); }
     }}>
     <input autoFocus aria-label="查找预览文字" placeholder="查找预览文字" value={query}
-      onChange={event => { setQuery(event.target.value); setCursor({ query: '', index: -1 }); }} />
+      onChange={event => onQueryChange(event.target.value)} />
     <button type="button" disabled={!matches.length} onClick={() => jump(-1)}>上一处</button>
     <button type="submit" disabled={!matches.length}>下一处</button>
     <span role="status">{status === 'pending' ? '查找中…' : status === 'error' ? '无法查找当前预览'

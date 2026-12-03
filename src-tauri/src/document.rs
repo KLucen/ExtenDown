@@ -46,6 +46,7 @@ pub struct OpenedDocument {
 pub struct DocumentSession {
     pub document: OpenedDocument,
     pub baseline: [u8; 32],
+    pub preferred_line_ending: LineEnding,
 }
 
 impl DocumentSession {
@@ -63,6 +64,7 @@ impl DocumentSession {
                 base_source: None,
             },
             baseline: digest(&[]),
+            preferred_line_ending: LineEnding::Lf,
         }
     }
 
@@ -75,6 +77,9 @@ impl DocumentSession {
         session.document.source = source;
         session.document.format = format;
         session.baseline = digest(&bytes);
+        if format.line_ending != LineEnding::None {
+            session.preferred_line_ending = format.line_ending;
+        }
         Ok(session)
     }
 
@@ -101,6 +106,7 @@ impl DocumentSession {
         )?;
         self.document.source = source;
         self.document.format = format;
+        self.preferred_line_ending = line_ending;
         self.document.revision += 1;
         self.document.format_changed = true;
         Ok(self.document.clone())
@@ -126,7 +132,13 @@ impl DocumentSession {
                 return Err("mixed-line-endings-read-only");
             }
         } else {
-            encode(source, self.document.format)?
+            encode(
+                source,
+                MarkdownFormat {
+                    line_ending: self.preferred_line_ending,
+                    ..self.document.format
+                },
+            )?
         };
         let baseline = if current_target {
             verify_baseline(&path, Some(self.baseline))?;
@@ -157,7 +169,22 @@ impl DocumentSession {
 #[derive(Default)]
 pub struct DocumentStore {
     pub windows: HashMap<String, DocumentSession>,
-    pub workspace_locations: HashMap<String, (String, u32)>,
+    pub workspace_locations: HashMap<String, WorkspaceLocation>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspacePosition {
+    pub line: u32,
+    pub search_preview: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLocation {
+    pub document_id: String,
+    #[serde(flatten)]
+    pub position: WorkspacePosition,
 }
 
 impl DocumentStore {
@@ -180,6 +207,15 @@ pub fn filename(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "未命名.md".into())
+}
+
+pub fn relocated_path(path: &Path, original: &Path, target: &Path) -> Option<PathBuf> {
+    let suffix = path.strip_prefix(original).ok()?;
+    Some(if suffix.as_os_str().is_empty() {
+        target.to_owned()
+    } else {
+        target.join(suffix)
+    })
 }
 
 pub fn supported_path(path: &Path) -> bool {
@@ -371,15 +407,16 @@ pub fn publish(
         if !metadata.is_file() || metadata.permissions().readonly() {
             return Err("save-failed");
         }
+        #[cfg(not(windows))]
         temp.as_file()
             .set_permissions(metadata.permissions())
             .map_err(|_| "save-failed")?;
     }
     temp.as_file().sync_all().map_err(|_| "save-failed")?;
-    validate()?;
     if overwrite {
-        temp.persist(path).map_err(|_| "save-failed")?;
+        replace_existing(path, temp, validate)?;
     } else {
+        validate()?;
         temp.persist_noclobber(path).map_err(|error| {
             if error.error.kind() == std::io::ErrorKind::AlreadyExists {
                 "external-change"
@@ -389,6 +426,96 @@ pub fn publish(
         })?;
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_existing(
+    path: &Path,
+    temp: tempfile::NamedTempFile,
+    validate: impl FnOnce() -> CommandResult<()>,
+) -> CommandResult<()> {
+    validate()?;
+    temp.persist(path).map_err(|_| "save-failed")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_existing(
+    path: &Path,
+    temp: tempfile::NamedTempFile,
+    validate: impl FnOnce() -> CommandResult<()>,
+) -> CommandResult<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+        fn ReplaceFileW(
+            replaced: *const u16,
+            replacement: *const u16,
+            backup: *const u16,
+            flags: u32,
+            exclude: *mut c_void,
+            reserved: *mut c_void,
+        ) -> i32;
+    }
+
+    let parent = path.parent().ok_or("save-failed")?;
+    let directory = tempfile::Builder::new()
+        .prefix(".extendown-save-backup-")
+        .tempdir_in(parent)
+        .map_err(|_| "save-failed")?;
+    let backup = directory
+        .path()
+        .join(path.file_name().ok_or("save-failed")?);
+    let temp = temp.into_temp_path();
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>()
+    };
+    let path_wide = wide(path);
+    let backup_wide = wide(&backup);
+    let temp_wide = wide(&temp);
+
+    // The path remains alive and NUL-terminated. Clear tempfile's temporary
+    // flag before Windows merges the original metadata into the new file.
+    if unsafe { SetFileAttributesW(temp_wide.as_ptr(), FILE_ATTRIBUTE_NORMAL) } == 0 {
+        return Err("save-failed");
+    }
+    validate()?;
+    // All path pointers refer to live, NUL-terminated buffers.
+    let replaced = unsafe {
+        ReplaceFileW(
+            path_wide.as_ptr(),
+            temp_wide.as_ptr(),
+            backup_wide.as_ptr(),
+            0,
+            null_mut(),
+            null_mut(),
+        ) != 0
+    };
+    if replaced {
+        return Ok(());
+    }
+
+    // A failed replacement can already have moved the original into the backup.
+    // A hard link restores its original name and cannot overwrite a new entry.
+    match fs::symlink_metadata(&backup) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err("save-failed"),
+        Ok(metadata) if metadata.is_file() && fs::hard_link(&backup, path).is_ok() => {
+            Err("save-failed")
+        }
+        _ => {
+            let _retained = directory.keep();
+            Err("save-backup-retained")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -409,6 +536,42 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
         document.save(path.clone(), "# Two\n", 1).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"\xef\xbb\xbf# Two\r\n");
+    }
+
+    #[test]
+    fn remembers_crlf_while_a_document_has_no_line_endings() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("line-ending.md");
+        fs::write(&path, b"First\r\nSecond\r\n").unwrap();
+        let path = path.canonicalize().unwrap();
+        let mut session = DocumentSession::open(path.clone()).unwrap();
+
+        let saved = session.save(path.clone(), "Single line", 0).unwrap();
+        assert_eq!(saved.format.line_ending, LineEnding::None);
+        assert_eq!(fs::read(&path).unwrap(), b"Single line");
+
+        let saved = session.save(path.clone(), "New\nLines", 1).unwrap();
+        assert_eq!(saved.format.line_ending, LineEnding::Crlf);
+        assert_eq!(fs::read(path).unwrap(), b"New\r\nLines");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preserves_named_streams_when_replacing_a_document() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("metadata.md");
+        fs::write(&path, b"Original text").unwrap();
+        let path = path.canonicalize().unwrap();
+        let mut stream = path.as_os_str().to_os_string();
+        stream.push(":test-metadata");
+        fs::write(&stream, b"Original metadata").unwrap();
+
+        let mut session = DocumentSession::open(path.clone()).unwrap();
+        session.save(path.clone(), "New text", 0).unwrap();
+
+        assert_eq!(fs::read(path).unwrap(), b"New text");
+        assert_eq!(fs::read(stream).unwrap(), b"Original metadata");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -12,7 +12,8 @@ export function mermaidSource(node: Element): string | undefined {
   if (node.tagName !== 'pre') return undefined;
   const code = node.children[0];
   if (code?.type !== 'element' || code.tagName !== 'code' ||
-    !Array.isArray(code.properties.className) || !code.properties.className.includes('language-mermaid') ||
+    !Array.isArray(code.properties.className) ||
+    !code.properties.className.some(name => typeof name === 'string' && name.toLowerCase() === 'language-mermaid') ||
     !code.children.every(child => child.type === 'text')) return undefined;
   return code.children.map(child => child.value).join('').trim();
 }

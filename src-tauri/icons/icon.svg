@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">Extendown</title>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#201633"/>
+  <path d="M30 89V49L54 71L85 40M78 48V89" fill="none" stroke="#E4D9FF" stroke-width="12" stroke-linecap="square" stroke-linejoin="bevel"/>
+  <path d="M96 19h15v15h-8l-7-7z" fill="#FFBA77"/>
+</svg>

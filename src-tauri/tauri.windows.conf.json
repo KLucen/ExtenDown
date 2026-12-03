@@ -20,6 +20,8 @@
     "fileAssociations": [],
     "windows": {
       "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
         "template": "windows/installer.nsi",
         "installerHooks": "windows/file-associations.nsh"
       }

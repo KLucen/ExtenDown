@@ -5,6 +5,7 @@ import { extraLanguagesExtension } from '../src/core/plugins/builtin.ts';
 import { builtinRawHtmlModule } from '../src/core/plugins/raw-html.ts';
 import { PluginRegistry } from '../src/core/plugins/registry.ts';
 import { loadAdditionalLanguages } from '../src/core/plugins/reading-extensions.ts';
+import { sectionsFromSnapshot } from '../src/core/sections.ts';
 import { markdownAnchorLine, offsetAtLine } from '../src/demo/workspace-links.ts';
 
 function elements(root) {
@@ -102,6 +103,52 @@ test('formula fences with attached delimiters preserve following text and CRLF p
   assert.equal(after.children.at(-1).value, 'c');
   assert.equal(elements(renderTree).filter(node => node.tagName === 'math').length, 5);
   assert.equal(elements(renderTree).filter(node => node.tagName === 'mtable').length, 1);
+});
+
+test('display math after an unindented list or quote preserves subsequent outline sections', () => {
+  const source = [
+    '### 习题 12', '#### 涉及知识点', '- 链方程 $r$',
+    '$$', 'x', '$$', '- 基向量 $v$', '',
+    '#### 解题思路', '> 特征值', '$$y$$',
+    '#### 详细解答', '$$', 'z', '$$',
+  ].join('\r\n');
+  const { snapshot, renderTree, fragments } = buildPreviewProjection(source);
+  const blocks = snapshot.root.children.filter(node => node.type === 'math');
+  assert.deepEqual(blocks.map(node => node.value), ['x', 'y', 'z']);
+  assert.equal(source.slice(blocks[0].position.start.offset, blocks[0].position.end.offset), '$$\r\nx\r\n$$');
+  assert.equal(elements(renderTree).filter(node => node.tagName === 'math').length, 5);
+  const { sections } = sectionsFromSnapshot(snapshot);
+  assert.deepEqual(sections.map(({ title, parentIndex }) => [title, parentIndex]), [
+    ['习题 12', null], ['涉及知识点', 0], ['解题思路', 0], ['详细解答', 0],
+  ]);
+  assert.equal(resolvePreviewFragment('#详细解答', fragments), '详细解答');
+});
+
+test('an unescaped pipe in table math preserves the formula and subsequent cells', () => {
+  const source = [
+    '| 左 | 右 |', '| :--- | ---: |',
+    '| $T|_W$ | $W$ 与 $T$ |',
+    'A $|x|$ | B',
+    String.raw`| $T\|_W$ | $x$ |`,
+    '| `$a` | `b$` | 普通多余列 |',
+    '| $5 | $10 | 普通多余列 |',
+  ].join('\r\n');
+  const { snapshot, renderTree } = buildPreviewProjection(source);
+  const [table] = snapshot.root.children;
+  const [, recovered, bare, escaped, ordinary, dollars] = table.children;
+  assert.deepEqual(table.align, ['left', 'right']);
+  assert.equal(recovered.children.length, 2);
+  const [restriction] = recovered.children[0].children;
+  assert.equal(restriction.type, 'inlineMath');
+  assert.equal(restriction.value, 'T|_W');
+  assert.equal(source.slice(restriction.position.start.offset, restriction.position.end.offset), '$T|_W$');
+  assert.equal(bare.children.length, 2);
+  assert.equal(escaped.children.length, 2);
+  assert.equal(ordinary.children.length, 3);
+  assert.equal(dollars.children.length, 3);
+  const tags = elements(renderTree);
+  assert.equal(tags.filter(node => node.tagName === 'td').length, 10);
+  assert.equal(tags.filter(node => node.tagName === 'math').length, 6);
 });
 
 test('preview renders every formula and highlights every recognized code block', () => {

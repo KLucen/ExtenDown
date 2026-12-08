@@ -1,10 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { ExportError, type ExportArtifact } from './contracts.ts';
-
-const MAX_EXPORT_BYTES = 64 * 1024 * 1024;
+import type { ExportArtifact } from './contracts.ts';
 
 export async function saveExportArtifact(artifact: ExportArtifact): Promise<string | null> {
-  if (artifact.bytes.byteLength > MAX_EXPORT_BYTES) throw new ExportError('document-too-large', '单个导出文件最大为 64 MiB。');
   if (isTauri()) {
     const metadata = new TextEncoder().encode(`${JSON.stringify({
       format: artifact.format,

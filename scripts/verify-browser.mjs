@@ -66,6 +66,31 @@ try {
     }
   });
 
+  await test('all Mermaid diagrams are shown in preview and exported HTML', async () => {
+    const page = await browser.newPage();
+    try {
+      const diagrams = Array.from({ length: 18 }, (_, index) =>
+        `~~~mermaid\nflowchart LR\n  A[开始 ${index}] --> B[完成 ${index}]\n~~~`);
+      const edges = Array.from({ length: 162 }, (_, index) => `  A --> B${index}[${'字'.repeat(36)} ${index}]`);
+      diagrams.push(['~~~mermaid', 'flowchart LR', ...edges, '~~~'].join('\n'));
+      await openDocument(page, diagrams.join('\n\n'));
+      const images = page.locator('.preview-pane img.mermaid-diagram');
+      await images.nth(18).waitFor({ state: 'attached' });
+      assert.equal(await images.count(), diagrams.length);
+      await page.evaluate(() => Promise.all([...document.querySelectorAll('.preview-pane img.mermaid-diagram')].map(image => image.decode())));
+
+      await page.getByRole('button', { name: '导出', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: '导出文档' });
+      await dialog.getByRole('radio', { name: 'HTML', exact: true }).check();
+      const download = page.waitForEvent('download');
+      await dialog.getByRole('button', { name: '导出 HTML' }).click({ timeout: 60_000 });
+      const html = (await readDownload(await download)).toString();
+      assert.equal([...html.matchAll(/<img class="mermaid-diagram"/gu)].length, diagrams.length);
+    } finally {
+      await page.close();
+    }
+  });
+
   await test('image export previews the same ZIP parts it saves and HTML keeps working links', async () => {
     const page = await browser.newPage();
     try {

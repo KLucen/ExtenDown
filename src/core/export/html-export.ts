@@ -1,5 +1,5 @@
 import type { Element, Nodes } from 'hast';
-import { MAX_MERMAID_DIAGRAMS, mermaidSource, renderMermaidImage } from '../plugins/mermaid.ts';
+import { mermaidSource, renderMermaidImage } from '../plugins/mermaid.ts';
 import { extraLanguagesExtension } from '../plugins/builtin.ts';
 import { loadAdditionalLanguages, READING_EXTENSION_CSS } from '../plugins/reading-extensions.ts';
 import { buildPreviewProjection } from '../preview-projection.ts';
@@ -20,7 +20,6 @@ const MATH_ATTRIBUTE_NAMES = new Set([
   'scriptlevel', 'separator', 'stretchy', 'symmetric', 'voffset', 'width',
 ]);
 const IMAGE_DATA = /^data:image\/(?:png|jpeg|gif|webp|bmp|avif|x-icon|vnd\.microsoft\.icon);base64,[\w+/]+={0,2}$/iu;
-const MAX_EMBEDDED_IMAGE_CHARACTERS = 32 * 1024 * 1024;
 
 const EXPORT_CSS = `:root{color-scheme:light;--text:#242820;--muted:#646b5e;--border:#d8ddcf;--surface:#fffef8;--code:#f1f4ea}*{box-sizing:border-box}html{background:var(--surface)}body{max-width:72ch;margin:0 auto;padding:48px 28px;color:var(--text);font:16px/1.75 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}h1,h2,h3,h4,h5,h6{line-height:1.3;margin:1.6em 0 .55em}h1{font-size:2.2rem}h2{font-size:1.55rem}p{margin:0 0 1rem}a{color:#1769aa;text-underline-offset:3px}blockquote{margin:1rem 0;padding:0 1rem;border-left:3px solid #9aaf91;color:var(--muted)}pre{overflow:auto;margin:1rem 0;padding:1rem;border:1px solid var(--border);border-radius:6px;background:var(--code);font:14px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}code{font:inherit} :not(pre)>code{padding:.1em .3em;border-radius:4px;background:var(--code)}table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{padding:.4rem .7rem;border:1px solid var(--border);text-align:left}th{background:var(--code)}img{max-width:100%;height:auto}.table-scroll{overflow-x:auto}.html-placeholder{color:var(--muted)}input[type=checkbox]{accent-color:#305645}`;
 
@@ -95,7 +94,8 @@ function serializeNode(
     })
     .join('');
   if (VOID_ELEMENTS.has(node.tagName)) return `<${node.tagName}${attributes}>`;
-  return `<${node.tagName}${attributes}>${node.children.map(child => serializeNode(child, headingIds, images, isMath)).join('')}</${node.tagName}>`;
+  const markup = `<${node.tagName}${attributes}>${node.children.map(child => serializeNode(child, headingIds, images, isMath)).join('')}</${node.tagName}>`;
+  return node.tagName === 'math' && properties.display === 'block' ? `<div class="math-scroll">${markup}</div>` : markup;
 }
 
 function titleFromSnapshot(snapshot: DocumentSnapshot): string {
@@ -121,20 +121,13 @@ async function resolveImages(root: Nodes, snapshot: DocumentSnapshot): Promise<E
   const diagrams = new WeakMap<Element, string>();
   const allowMermaid = typeof document !== 'undefined';
   if (!snapshot.resolveImage && !allowMermaid) return { local, diagrams };
-  let remaining = MAX_EMBEDDED_IMAGE_CHARACTERS;
-  let diagramCount = 0;
   const seen = new Map<string, string | null>();
   for (const node of elements(root)) {
-    if (remaining <= 0) break;
-    if (allowMermaid && diagramCount < MAX_MERMAID_DIAGRAMS) {
+    if (allowMermaid) {
       const source = mermaidSource(node);
       if (source) {
-        diagramCount++;
         const resolved = await renderMermaidImage(source).catch(() => null);
-        if (resolved && resolved.length <= remaining) {
-          diagrams.set(node, resolved);
-          remaining -= resolved.length;
-        }
+        if (resolved) diagrams.set(node, resolved);
         continue;
       }
     }
@@ -142,15 +135,11 @@ async function resolveImages(root: Nodes, snapshot: DocumentSnapshot): Promise<E
     if (node.tagName !== 'img' || typeof source !== 'string' || !snapshot.resolveImage ||
         /^(?:[a-z][a-z\d+.-]*:|[/\\#])/iu.test(source)) continue;
     if (!seen.has(source)) {
-      if (seen.size >= 128) continue;
       const resolved = await snapshot.resolveImage(source).catch(() => null);
-      seen.set(source, resolved && resolved.length <= remaining && IMAGE_DATA.test(resolved) ? resolved : null);
+      seen.set(source, resolved && IMAGE_DATA.test(resolved) ? resolved : null);
     }
     const resolved = seen.get(source);
-    if (resolved && resolved.length <= remaining) {
-      local.set(node, resolved);
-      remaining -= resolved.length;
-    }
+    if (resolved) local.set(node, resolved);
   }
   return { local, diagrams };
 }
@@ -189,7 +178,7 @@ export function exportHtmlPage(content: ExportContent, options?: Readonly<Export
   const background = exportBackground(options);
   // The serializer escapes markup in values and writes attributes with double quotes.
   const body = preview ? content.body.replace(/<a(?=[\s>])[^>]*>/gu, tag => tag.replace(/ href="[^"]*"/u, '')) : content.body;
-  const css = `${EXPORT_CSS}\n${READING_EXTENSION_CSS}\n:root{--surface:${background}} pre{white-space:pre-wrap;overflow-wrap:anywhere} th,td{overflow-wrap:anywhere} .extendown-export{display:flow-root;overflow-wrap:anywhere} .extendown-export>:first-child{margin-top:0}`;
+  const css = `${EXPORT_CSS}\n${READING_EXTENSION_CSS}\n:root{--surface:${background}} body{max-inline-size:none;padding-inline:clamp(12px,5vw,28px)} pre{white-space:pre-wrap;overflow-wrap:anywhere} th,td{overflow-wrap:anywhere} .extendown-export{display:flow-root;max-inline-size:var(--reading-measure);margin-inline:auto;overflow-wrap:anywhere} .extendown-export>:first-child{margin-top:0}`;
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>${escapeText(title)}</title><style>${css}</style></head><body><main class="extendown-export" data-revision="${content.revision}">${body}</main></body></html>`;
 }
 

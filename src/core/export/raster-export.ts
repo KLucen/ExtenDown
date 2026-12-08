@@ -6,9 +6,6 @@ import type { PdfText } from './pdf-engine.ts';
 const IMAGE_WIDTH = 900;
 const MAX_CANVAS_SIDE = 16_384;
 const MAX_CANVAS_PIXELS = 22_000_000;
-const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
-const MAX_PDF_PAGES = 100;
-const MAX_IMAGE_SEGMENTS = 100;
 const IMAGE_SEGMENT_HEIGHT = 1200;
 const MM_TO_PX = 96 / 25.4;
 const IMAGE_MIME = { png: 'image/png', jpg: 'image/jpeg' } as const;
@@ -48,17 +45,16 @@ export function planPdfPages(
   pageHeight: number,
   blockEnds: readonly number[],
   protectedBands: readonly VerticalBand[] = [],
-  maxPages = MAX_PDF_PAGES,
 ): readonly { top: number; height: number }[] {
+  if (!Number.isFinite(height) || !Number.isFinite(pageHeight) || pageHeight <= 0) {
+    throw new ExportError('invalid-options', '导出页面尺寸无效。');
+  }
   const pages: { top: number; height: number }[] = [];
   const bands = mergeBands(protectedBands);
   let top = 0;
   let blockIndex = 0;
   let bandIndex = 0;
   while (top < height) {
-    if (pages.length >= maxPages) {
-      throw new ExportError('document-too-large', `单份文档最多导出 ${maxPages} 页或分段。请拆分文档后再导出。`);
-    }
     const maxBottom = Math.min(top + pageHeight, height);
     let suggestedBottom = 0;
     while (blockIndex < blockEnds.length && blockEnds[blockIndex] <= maxBottom) {
@@ -118,15 +114,12 @@ function textBands(body: HTMLElement, bodyTop: number, pageHeight: number): read
   return bands;
 }
 
-function pageCuts(body: HTMLElement, pageHeight: number, maxPages: number) {
+function pageCuts(body: HTMLElement, pageHeight: number) {
   const bounds = body.getBoundingClientRect();
   const height = Math.max(1, Math.ceil(bounds.height));
-  if (height > pageHeight * maxPages) {
-    throw new ExportError('document-too-large', `单份文档最多导出 ${maxPages} 页或分段。请拆分文档后再导出。`);
-  }
   const blockEnds = Array.from(body.querySelectorAll('main > *'), block =>
     Math.ceil(block.getBoundingClientRect().bottom - bounds.top)).sort((left, right) => left - right);
-  return planPdfPages(height, pageHeight, blockEnds, textBands(body, bounds.top, pageHeight), maxPages);
+  return planPdfPages(height, pageHeight, blockEnds, textBands(body, bounds.top, pageHeight));
 }
 
 function outputScale(options?: Readonly<ExportOptions>): number {
@@ -203,7 +196,15 @@ async function withExportPage<T>(
       }
       signal?.throwIfAborted();
     }
-    const overflows = [...body.querySelectorAll('pre, table, math')].some(
+    // A raster page has no horizontal scroll. Fit each formula to its column
+    // using the MathML content width, including wide matrices and equations.
+    for (const formula of body.querySelectorAll<MathMLElement>('math')) {
+      const column = formula.parentElement;
+      if (!column || column.clientWidth === 0) continue;
+      const width = Math.max(formula.scrollWidth, formula.getBoundingClientRect().width);
+      if (width > column.clientWidth + 1) formula.style.zoom = String((column.clientWidth - 1) / width);
+    }
+    const overflows = [...body.querySelectorAll('pre, table, .math-scroll')].some(
       element => element.clientWidth > 0 && element.scrollWidth > element.clientWidth + 1,
     );
     if (body.scrollWidth > width + 1 || overflows) {
@@ -294,7 +295,7 @@ function prepareImageLayout(content: ExportContent, options?: Readonly<ExportOpt
         throw error;
       }
     }
-    const pages = split ? pageCuts(body, IMAGE_SEGMENT_HEIGHT, MAX_IMAGE_SEGMENTS) : [{ top: 0, height }];
+    const pages = split ? pageCuts(body, IMAGE_SEGMENT_HEIGHT) : [{ top: 0, height }];
     return { ...rasterLayout(body, IMAGE_WIDTH, pages, background), kind: 'image' as const, scale };
   }, split ? IMAGE_SEGMENT_HEIGHT - 8 : undefined, signal);
 }
@@ -315,15 +316,10 @@ async function renderImage(
     return image;
   }
   const files: Record<string, Uint8Array> = {};
-  let payloadBytes = 0;
   for (const [index, page] of layout.pages.entries()) {
     checkAborted(progress);
     const image = await captureImage(layout, page, format, layout.scale);
     checkAborted(progress);
-    payloadBytes += image.length;
-    if (payloadBytes > MAX_OUTPUT_BYTES) {
-      throw new ExportError('document-too-large', '分段图片超过 64 MiB。请选择较低清晰度，或拆分文档。');
-    }
     files[`page-${String(index + 1).padStart(3, '0')}.${format}`] = image;
     progress?.onPage(index + 1, layout.pages.length);
   }
@@ -396,7 +392,7 @@ export async function previewRenderedLayout(
   if (format !== 'pdf') return prepareImageLayout(content, options, signal);
   const layout = pdfLayout(options);
   return withExportPage(content, layout.width, 0, options, body => {
-    const pages = pageCuts(body, layout.pageHeight, MAX_PDF_PAGES);
+    const pages = pageCuts(body, layout.pageHeight);
     return { ...layout, ...rasterLayout(body, layout.width, pages, exportBackground(options)), kind: 'pdf' as const };
   }, layout.pageHeight - 8, signal);
 }
@@ -422,20 +418,17 @@ async function renderPdf(
   const layout = pdfLayout(options);
   const scale = outputScale(options);
   return withExportPage(content, layout.width, 0, options, async body => {
-    const cuts = pageCuts(body, layout.pageHeight, MAX_PDF_PAGES);
+    const cuts = pageCuts(body, layout.pageHeight);
     const pdf = await createPdf(layout.widthMm, layout.heightMm, options?.title?.trim() || content.title);
     const background = exportBackground(options);
     const rgb = [1, 3, 5].map(index => Number.parseInt(background.slice(index, index + 2), 16) / 255) as [number, number, number];
     const raster = rasterLayout(body, layout.width, cuts, background);
     const text = splitTextRuns(body, cuts, layout);
-    let imageBytes = 0;
     progress?.onPage(0, cuts.length);
     for (const [index, page] of cuts.entries()) {
       checkAborted(progress);
       const image = await captureImage(raster, page, 'jpg', scale);
       checkAborted(progress);
-      imageBytes += image.length;
-      if (imageBytes > MAX_OUTPUT_BYTES) throw new ExportError('document-too-large', 'PDF 导出超过 64 MiB。请选择较低清晰度，或拆分文档。');
       await pdf.addPage(image, layout.margin, layout.contentWidthMm, page.height * layout.contentWidthMm / layout.width,
         rgb, text[index]);
       progress?.onPage(index + 1, cuts.length);
@@ -458,7 +451,6 @@ export async function exportRendered(
     checkAborted(progress);
     const bytes = await (format === 'pdf' ? renderPdf(content, options, progress) : renderImage(content, format, options, progress));
     checkAborted(progress);
-    if (bytes.byteLength > MAX_OUTPUT_BYTES) throw new ExportError('document-too-large', '导出超过 64 MiB。请选择较低清晰度，或拆分文档。');
     const split = format !== 'pdf' && options?.splitImages;
     const filename = exportFilename(snapshot.name, format);
     return {

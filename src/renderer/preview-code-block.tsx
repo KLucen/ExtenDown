@@ -6,11 +6,10 @@ interface PreviewCodeBlockProps extends ComponentProps<'pre'> {
   readonly language?: string;
   readonly code: string;
   readonly diagram?: string;
-  readonly diagramLimited: boolean;
   readonly 'data-preview-anchor'?: number;
 }
 
-export function PreviewCodeBlock({ language, code, diagram, diagramLimited, children,
+export function PreviewCodeBlock({ language, code, diagram, children,
   'data-preview-anchor': previewAnchor, ...props }: PreviewCodeBlockProps) {
   const blockId = useId();
   const modalTitleId = useId();
@@ -57,8 +56,8 @@ export function PreviewCodeBlock({ language, code, diagram, diagramLimited, chil
     </figcaption>
     <div id={blockId} hidden={folded}>
       {result?.url ? <img className="mermaid-diagram" src={result.url} alt="Mermaid 图表" /> : <>
-        {(result || diagramLimited) && <small className="preview-note" data-preview-chrome>
-          {diagramLimited ? '已达到当前预览的图表数量上限。' : 'Mermaid 图表无法渲染，已显示源码。'}
+        {result && <small className="preview-note" data-preview-chrome>
+          Mermaid 图表无法渲染，已显示源码。
         </small>}
         <pre {...props} data-preview-anchor={diagram ? undefined : previewAnchor}>{children}</pre>
       </>}

@@ -4,7 +4,7 @@ import type { Components, ExtraProps } from 'react-markdown';
 import type { Element, Root } from 'hast';
 import { buildPreviewProjection, resolvePreviewFragment } from '../core/preview-projection.ts';
 import { parseMarkdownSnapshot } from '../core/markdown-snapshot.ts';
-import { MAX_MERMAID_DIAGRAMS, mermaidSource } from '../core/plugins/mermaid.ts';
+import { mermaidSource } from '../core/plugins/mermaid.ts';
 import { READING_EXTENSION_CSS, type ReadingOptions } from '../core/plugins/reading-extensions.ts';
 import {
   buildPreviewParagraphSplitPatch, buildPreviewTextPatch, collectPreviewEdits, PREVIEW_FORMAT_COMMANDS, type EditablePreviewTable,
@@ -314,7 +314,6 @@ function previewDiagrams(tree: Root): ReadonlyMap<number, string> {
   const diagrams = new Map<number, string>();
   function visit(parent: Root | Element) {
     for (const child of parent.children) {
-      if (diagrams.size >= MAX_MERMAID_DIAGRAMS) return;
       if (child.type !== 'element') continue;
       const source = mermaidSource(child);
       const offset = child.position?.start.offset;
@@ -831,8 +830,7 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
         const codeProps = { ...props, tabIndex: 0, 'aria-label': '代码块，可水平滚动' };
         if (!block) return <pre {...codeProps} {...equationMenuTarget(offset, true)}>{children}</pre>;
         const diagram = offset === undefined ? undefined : diagrams.get(offset);
-        return <PreviewCodeBlock {...codeProps} language={block.language} code={block.value} diagram={diagram}
-          diagramLimited={Boolean(!diagram && diagrams.size === MAX_MERMAID_DIAGRAMS && node && mermaidSource(node))}>
+        return <PreviewCodeBlock {...codeProps} language={block.language} code={block.value} diagram={diagram}>
           {children}
         </PreviewCodeBlock>;
       },
@@ -840,8 +838,10 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
         const offset = node?.position?.start.offset;
         return <code {...props} {...equationMenuTarget(offset, false)}>{children}</code>;
       },
-      math: ({ node, children, ...props }: ExtraProps & { children?: ReactNode }) =>
-        createElement('math', { ...props, ...equationMenuTarget(node?.position?.start.offset) }, children),
+      math: ({ node, children, ...props }: ExtraProps & { children?: ReactNode }) => {
+        const formula = createElement('math', { ...props, ...equationMenuTarget(node?.position?.start.offset) }, children);
+        return node?.properties.display === 'block' ? <div className="math-scroll">{formula}</div> : formula;
+      },
     };
   }, [diagrams, draft?.container, edits, markdownCode, canOpenLink, previewId, projection, resolveImage, tableCells]);
 

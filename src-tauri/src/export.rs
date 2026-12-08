@@ -3,7 +3,6 @@ use std::path::Path;
 use tauri::ipc::{InvokeBody, Request};
 
 const MAX_METADATA_BYTES: usize = 1024;
-const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,8 +90,8 @@ fn parse_export_packet(packet: &[u8]) -> Result<(ExportMetadata, &[u8]), String>
     {
         return Err("无效的导出文件名。".to_owned());
     }
-    if bytes.is_empty() || bytes.len() > MAX_EXPORT_BYTES || !metadata.accepts_bytes(bytes) {
-        return Err("导出内容与格式不符，或文件超过 64 MiB。".to_owned());
+    if !metadata.accepts_bytes(bytes) {
+        return Err("导出内容与格式不符。".to_owned());
     }
     Ok((metadata, bytes))
 }

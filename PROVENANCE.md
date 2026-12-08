@@ -4,7 +4,7 @@ MerMarkd 源版本
 
 `3db65301bd063a35844263c7199ac7ee5a852e3c`
 
-下列 22 项来自该 Git 提交。已逐项比对，内容一致，部分文件采用 Windows 检出的 CRLF。
+下列 22 项来自该 Git 提交。初次引入时已逐项比对，部分文件采用 Windows 检出的 CRLF。后续版本在此基础上继续维护。
 
 - `src/core/editor-text.ts`
 - `src/core/markdown-reading.ts`

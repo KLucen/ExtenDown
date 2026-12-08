@@ -5,10 +5,11 @@ import remarkMath from 'remark-math';
 import remarkParse from 'remark-parse';
 import { unified } from 'unified';
 import { remarkHighlightSyntax } from './markdown-highlight.ts';
+import { remarkMathFences } from './markdown-math.ts';
 
 function processor(source: string) {
   return unified().use(remarkParse).use(remarkGfm).use(remarkFrontmatter, 'yaml')
-    .use(remarkMath).use(remarkHighlightSyntax, { source });
+    .use(remarkMath).use(remarkMathFences).use(remarkHighlightSyntax, { source });
 }
 
 /** Parser tree and exact source travel together. Consumers must not mutate the tree. */

@@ -473,7 +473,7 @@ async fn read_document_image(
             workspace::workspace_image_path(&window, path, &reference)
                 .map_or_else(|| image_path(path, &reference), Result::ok)
         })
-        .and_then(|path| bounded_read(&path, 8 * 1024 * 1024).ok())
+        .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| {
             image_mime(&bytes).map(|mime| format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
         });

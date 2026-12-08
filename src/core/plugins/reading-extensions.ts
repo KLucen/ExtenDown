@@ -43,7 +43,8 @@ export function loadAdditionalLanguages(): Promise<void> {
 }
 
 export const READING_EXTENSION_CSS = [
-  'math[display="block"]{overflow-x:auto;margin:1em 0}',
+  ':root{--reading-measure:min(76ch,40ic)}',
+  '.math-scroll{max-inline-size:100%;overflow-x:auto;margin:1em 0}',
   '.markdown-body em,.markdown-body i{font-style:oblique 12deg;font-synthesis:style}',
   '.markdown-body mark{padding:.06em .16em;color:#29230d;background:#f2d56c;border-radius:2px}',
   'pre code .hljs-keyword,pre code .hljs-selector-tag,pre code .hljs-literal{color:var(--syntax-keyword,#8b3488);font-weight:600}',
@@ -51,10 +52,6 @@ export const READING_EXTENSION_CSS = [
   'pre code .hljs-number,pre code .hljs-built_in,pre code .hljs-title{color:var(--syntax-number,#245e97)}',
   'pre code .hljs-comment,pre code .hljs-meta{color:var(--syntax-comment,#657267);font-style:italic}',
 ].join('\n');
-
-const MAX_HIGHLIGHT_LENGTH = 40_000;
-
-const mathRenderer = renderMath;
 
 function highlightedNode(node: Root['children'][number] | ElementContent): ElementContent[] {
   if (node.type === 'text') return [{ type: 'text', value: node.value }];
@@ -66,22 +63,20 @@ function highlightedNode(node: Root['children'][number] | ElementContent): Eleme
   return className.length > 0 ? [{ type: 'element', tagName: 'span', properties: { className }, children }] : children;
 }
 
-function highlight(parent: Element, remaining: number, extra: boolean): number {
+function highlight(parent: Element, extra: boolean) {
   const code = parent.children[0];
-  if (code?.type !== 'element' || code.tagName !== 'code' || !Array.isArray(code.properties.className)) return 0;
+  if (code?.type !== 'element' || code.tagName !== 'code' || !Array.isArray(code.properties.className)) return;
   const className = code.properties.className.find(name => typeof name === 'string' && name.startsWith('language-'));
   const language = typeof className === 'string' ? className.slice('language-'.length).toLowerCase() : '';
   const highlighter = hljs.getLanguage(language) ? hljs : extra ? additionalHighlighter : undefined;
-  if (!highlighter?.getLanguage(language) || !code.children.every(child => child.type === 'text')) return 0;
+  if (!highlighter?.getLanguage(language) || !code.children.every(child => child.type === 'text')) return;
   const source = code.children.map(child => child.value).join('');
-  if (source.length > MAX_HIGHLIGHT_LENGTH || source.length > remaining) return 0;
   try {
     const markup = highlighter.highlight(source, { language, ignoreIllegals: true }).value;
     code.children = fromHtml(markup, { fragment: true }).children.flatMap(highlightedNode);
   } catch {
     // Retain the already sanitized code text if a grammar fails.
   }
-  return source.length;
 }
 
 export function applyReadingExtensions(root: Root, snapshot: MarkdownSnapshot, options: ReadingOptions): Root {
@@ -94,8 +89,6 @@ export function applyReadingExtensions(root: Root, snapshot: MarkdownSnapshot, o
     if ('children' in node) node.children.forEach(collect);
   };
   collect(snapshot.root);
-  let mathBudget = 256;
-  let highlightBudget = 200_000;
   const extra = options.extensions?.some(extension => extension.id === extraLanguagesExtension.id) ?? false;
   const visit = (parent: Root | Element): void => {
     for (let index = 0; index < parent.children.length; index++) {
@@ -103,17 +96,15 @@ export function applyReadingExtensions(root: Root, snapshot: MarkdownSnapshot, o
       if (node.type !== 'element') continue;
       const offset = node.position?.start.offset;
       const equation = offset === undefined ? undefined : equations.get(offset);
-      if (equation && node.tagName === (equation.display ? 'pre' : 'code') && mathBudget-- > 0) {
-        const rendered = mathRenderer?.(equation.source, equation.display);
+      if (equation && node.tagName === (equation.display ? 'pre' : 'code')) {
+        const rendered = renderMath(equation.source, equation.display);
         if (rendered) {
           rendered.position = node.position;
           parent.children[index] = rendered;
           continue;
         }
       }
-      if (options.highlightCode && node.tagName === 'pre' && highlightBudget > 0) {
-        highlightBudget -= highlight(node, highlightBudget, extra);
-      }
+      if (options.highlightCode && node.tagName === 'pre') highlight(node, extra);
       visit(node);
     }
   };

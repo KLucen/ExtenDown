@@ -90,6 +90,30 @@ test('==highlight== syntax renders as mark and remains safe inside preview proje
   assert.equal(mark.children[0].value, '重要内容');
 });
 
+test('formula fences with attached delimiters preserve following text and CRLF positions', () => {
+  const matrix = ['$$\\begin{pmatrix}', '1&2\\\\', '3&4', '\\end{pmatrix}$$'].join('\r\n');
+  const source = `正文 $a$\r\n${matrix}\r\n$$b$$\r\n后续正文 $c$\r\n\r\n> $$\r\n> d\r\n> $$\r\n\r\n~~~text\r\n$$literal$$\r\n~~~`;
+  const { snapshot, renderTree } = buildPreviewProjection(source);
+  const [before, block, next, after] = snapshot.root.children;
+  assert.equal(before.type, 'paragraph');
+  assert.equal(block.type, 'math');
+  assert.equal(source.slice(block.position.start.offset, block.position.end.offset), matrix);
+  assert.equal(next.value, 'b');
+  assert.equal(after.children.at(-1).value, 'c');
+  assert.equal(elements(renderTree).filter(node => node.tagName === 'math').length, 5);
+  assert.equal(elements(renderTree).filter(node => node.tagName === 'mtable').length, 1);
+});
+
+test('preview renders every formula and highlights every recognized code block', () => {
+  const math = Array.from({ length: 300 }, (_, i) => `$x_{${i}}$`).join('\n\n');
+  const wide = '$$' + 'x+'.repeat(1_100) + 'y$$';
+  const code = Array.from({ length: 6 }, (_, i) => `~~~js\n// ${'x'.repeat(39_995 + i)}\nconst value = ${i};\n~~~`);
+  const { renderTree } = buildPreviewProjection([math, wide, ...code].join('\n\n'), { highlightCode: true });
+  const nodes = elements(renderTree);
+  assert.equal(nodes.filter(node => node.tagName === 'math').length, 301);
+  assert.equal(nodes.filter(node => node.properties.className?.includes('hljs-keyword')).length, code.length);
+});
+
 test('the optional HTML plugin renders allowlisted block tags and filters unsafe content', () => {
   const source = '<div align="center" onclick="alert(1)">安全 <strong>正文</strong></div>\n\n<script>SECRET</script>';
   const registry = new PluginRegistry();

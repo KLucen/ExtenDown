@@ -92,7 +92,9 @@ test('page cuts skip protected text lines, including wrapped code and inline mat
   ]), [
     { top: 0, height: 90 }, { top: 90, height: 94 }, { top: 184, height: 76 },
   ]);
-  assert.throws(() => planPdfPages(201, 100, [], [], 2), { code: 'document-too-large' });
+  const pages = planPdfPages(10_201, 100, []);
+  assert.equal(pages.length, 103);
+  assert.deepEqual(pages.at(-1), { top: 10_200, height: 1 });
 });
 
 test('offline HTML preserves in-document anchors and leaves relative links inert', () => {

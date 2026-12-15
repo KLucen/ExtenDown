@@ -180,6 +180,9 @@ async function withExportPage<T>(
     const body = childDocument.body;
     Object.assign(body.style, { maxWidth: 'none', width: `${width}px`, padding: `${padding}px`, margin: '0', backgroundColor: exportBackground(options) });
     childDocument.documentElement.style.overflow = 'hidden';
+    // Static pages have no disclosure controls. Expand nested sections in the
+    // export frame before measuring images, page breaks and PDF text positions.
+    for (const section of body.querySelectorAll('details')) section.open = true;
     await childDocument.fonts.ready;
     signal?.throwIfAborted();
     for (const image of childDocument.images) {

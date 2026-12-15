@@ -1,5 +1,7 @@
 import { EditorView } from '@codemirror/view';
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import type { SourceOutlineSection } from '../core/source-outline';
+import { expandPreviewAncestors } from '../renderer/preview-layout';
 import type { VisibleSearchResults } from '../renderer/reader-search';
 import { useReaderSearch } from '../renderer/use-reader-search';
 
@@ -66,13 +68,104 @@ function previewTop(container: HTMLElement, element: HTMLElement): number {
   return container.scrollTop + element.getBoundingClientRect().top - container.getBoundingClientRect().top - container.clientTop;
 }
 
-export function usePreviewJump(reading: RefObject<HTMLDivElement | null>, documentKey: number, revision: number, enabled: boolean) {
+const jumpMargin = 16;
+
+// WebView2 rounds scrollHeight and clientHeight independently, while scrollTop
+// can be fractional. The reported gap at the bottom can exceed one CSS pixel.
+function atScrollEnd(position: number, max: number): boolean {
+  return position > 0 && max > 0 && max - position <= 2;
+}
+
+function headingAtReadingPosition(container: HTMLElement, headings: readonly HTMLElement[]): number {
+  const max = container.scrollHeight - container.clientHeight;
+  if (atScrollEnd(container.scrollTop, max)) return Number(headings.at(-1)?.dataset.previewAnchor ?? -1);
+
+  const inset = Math.max(jumpMargin, parseFloat(getComputedStyle(container).paddingTop));
+  const line = container.getBoundingClientRect().top + container.clientTop + inset + 1;
+  let low = 0;
+  let high = headings.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (headings[middle].getBoundingClientRect().top <= line) low = middle + 1;
+    else high = middle;
+  }
+  // The introduction before the first heading has no outline entry.
+  return low ? Number(headings[low - 1].dataset.previewAnchor) : -1;
+}
+
+export function usePreviewNavigation(reading: RefObject<HTMLDivElement | null>, documentKey: number, revision: number,
+  enabled: boolean, sections: readonly SourceOutlineSection[]) {
+  const [readingOffset, setReadingOffset] = useState<number>();
+  // Several headings at the end can share the same clamped scroll position.
+  // Keep an explicit choice until the reader actually moves away from it.
+  const pinned = useRef<{ container: HTMLElement; top: number; target?: HTMLElement } | null>(null);
   const pending = useRef<MutationObserver | null>(null);
-  useEffect(() => () => {
+  useLayoutEffect(() => {
+    setReadingOffset(undefined);
+  }, [documentKey]);
+  useLayoutEffect(() => {
+    pinned.current = null;
+  }, [documentKey, enabled]);
+  useLayoutEffect(() => () => {
     pending.current?.disconnect();
     pending.current = null;
+    if (pinned.current?.target) pinned.current = null;
   }, [documentKey, revision, enabled]);
-  return useCallback((offset: number, focus = true) => {
+
+  useLayoutEffect(() => {
+    const container = reading.current;
+    // When temporarily switching to source, keep the last reading position
+    // until an actual selection or edit hands navigation back to the cursor.
+    if (!enabled || !container) return;
+    if (!sections.length) {
+      setReadingOffset(undefined);
+      return;
+    }
+    const offsets = new Set(sections.map(section => section.sourceOffset));
+    let headings: HTMLElement[] | undefined;
+    let frame = 0;
+    const measure = () => {
+      frame = 0;
+      const pin = pinned.current;
+      if (pin?.container === container && Math.abs(container.scrollTop - pin.top) < 1 &&
+          (!pin.target || (pin.target.isConnected && !pin.target.closest('details:not([open])')))) {
+        setReadingOffset(pin.target ? Number(pin.target.dataset.previewAnchor) : undefined);
+        return;
+      }
+      pinned.current = null;
+      headings ??= Array.from(container.querySelectorAll<HTMLElement>(':is(h1,h2,h3,h4,h5,h6)[data-preview-anchor]'))
+        .filter(element => offsets.has(Number(element.dataset.previewAnchor)) && !element.closest('details:not([open])'));
+      setReadingOffset(headingAtReadingPosition(container, headings));
+    };
+    function schedule() {
+      if (!frame) frame = requestAnimationFrame(measure);
+    }
+    const mutations = new MutationObserver(() => {
+      headings = undefined;
+      schedule();
+    });
+    mutations.observe(container, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-preview-anchor', 'open'] });
+    const resize = new ResizeObserver(schedule);
+    resize.observe(container);
+    const article = container.querySelector('article');
+    if (article) resize.observe(article);
+    container.addEventListener('scroll', schedule, { passive: true });
+    measure();
+    return () => {
+      cancelAnimationFrame(frame);
+      container.removeEventListener('scroll', schedule);
+      mutations.disconnect();
+      resize.disconnect();
+    };
+  }, [reading, documentKey, enabled, sections]);
+
+  function followCursor() {
+    const container = reading.current;
+    pinned.current = container && { container, top: container.scrollTop };
+    setReadingOffset(undefined);
+  }
+
+  const previewJump = useCallback((offset: number, focus = true) => {
     pending.current?.disconnect();
     pending.current = null;
     const container = reading.current;
@@ -80,7 +173,10 @@ export function usePreviewJump(reading: RefObject<HTMLDivElement | null>, docume
     const reveal = () => {
       const target = container.querySelector<HTMLElement>(`[data-preview-anchor="${offset}"]`);
       if (!target) return false;
-      container.scrollTop = previewTop(container, target) - 16;
+      expandPreviewAncestors(target);
+      container.scrollTop = previewTop(container, target) - jumpMargin;
+      pinned.current = { container, top: container.scrollTop, target };
+      setReadingOffset(offset);
       if (focus) target.focus({ preventScroll: true });
       return true;
     };
@@ -94,10 +190,24 @@ export function usePreviewJump(reading: RefObject<HTMLDivElement | null>, docume
     observer.observe(container, { childList: true, subtree: true });
     pending.current = observer;
   }, [reading]);
+  return { readingOffset, previewJump, followCursor };
 }
 
 export function useSplitScroll(sourcePane: RefObject<HTMLElement | null>, reading: RefObject<HTMLDivElement | null>,
   documentKey: number, enabled: boolean) {
+  const synchronized = useRef(new WeakMap<HTMLElement, number>());
+  const pending = useRef<{ origin: HTMLElement; destination: HTMLElement } | undefined>(undefined);
+  const markSourceScroll = useCallback((editor: EditorView) => {
+    const source = editor.scrollDOM;
+    synchronized.current.set(source, source.scrollTop);
+    // CodeMirror replaces estimated line heights when it renders a distant
+    // viewport. Its resulting scroll correction belongs to this same jump.
+    editor.requestMeasure({
+      key: synchronized,
+      read: () => undefined,
+      write: () => queueMicrotask(() => synchronized.current.set(source, source.scrollTop)),
+    });
+  }, []);
   useEffect(() => {
     const sourceEditor = sourcePane.current && EditorView.findFromDOM(sourcePane.current);
     if (!enabled || !sourceEditor || !reading.current) return;
@@ -106,27 +216,26 @@ export function useSplitScroll(sourcePane: RefObject<HTMLElement | null>, readin
     const target = reading.current;
     let anchors: { offset: number; element: HTMLElement }[] | null = null;
     const observer = new MutationObserver(() => { anchors = null; });
-    observer.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-preview-anchor'] });
+    observer.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-preview-anchor', 'open'] });
     let frame = 0;
-    let pending: { origin: HTMLElement; destination: HTMLElement } | undefined;
-    const synchronized = new WeakMap<HTMLElement, number>();
     function sync(origin: HTMLElement, destination: HTMLElement) {
-      const expected = synchronized.get(origin);
-      synchronized.delete(origin);
+      const expected = synchronized.current.get(origin);
       if (expected !== undefined && Math.abs(origin.scrollTop - expected) < 2) return;
-      pending = { origin, destination };
+      synchronized.current.delete(origin);
+      pending.current = { origin, destination };
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
-        if (!pending) return;
-        const { origin, destination } = pending;
-        pending = undefined;
+        if (!pending.current) return;
+        const { origin, destination } = pending.current;
+        pending.current = undefined;
         const originMax = origin.scrollHeight - origin.clientHeight;
         const destinationMax = destination.scrollHeight - destination.clientHeight;
         if (originMax <= 0 || destinationMax <= 0) return;
         if (!anchors) {
           anchors = [];
           for (const element of target.querySelectorAll<HTMLElement>('[data-preview-anchor]')) {
+            if (element.closest('details:not([open])')) continue;
             const offset = Number(element.dataset.previewAnchor);
             if (offset > (anchors.at(-1)?.offset ?? -1)) anchors.push({ offset, element });
           }
@@ -149,10 +258,11 @@ export function useSplitScroll(sourcePane: RefObject<HTMLElement | null>, readin
         const destStart = low === 0 ? 0 : to(low - 1);
         const destEnd = low === anchors.length ? destinationMax : to(low);
         const mapped = destStart + (destEnd - destStart) * (end > start ? (position - start) / (end - start) : 0);
-        const top = position < 1 ? 0 : position >= originMax - 1 ? destinationMax : Math.min(destinationMax, Math.max(0, mapped));
+        const top = position < 1 ? 0 : atScrollEnd(position, originMax) ? destinationMax : Math.min(destinationMax, Math.max(0, mapped));
         if (Math.abs(destination.scrollTop - top) < 2) return;
         destination.scrollTop = top;
-        synchronized.set(destination, destination.scrollTop);
+        if (destination === source) markSourceScroll(editor);
+        else synchronized.current.set(destination, destination.scrollTop);
       });
     }
     const fromSource = () => sync(source, target);
@@ -163,7 +273,22 @@ export function useSplitScroll(sourcePane: RefObject<HTMLElement | null>, readin
       source.removeEventListener('scroll', fromSource);
       target.removeEventListener('scroll', fromReading);
       cancelAnimationFrame(frame);
+      pending.current = undefined;
+      synchronized.current.delete(source);
+      synchronized.current.delete(target);
       observer.disconnect();
     };
-  }, [sourcePane, reading, documentKey, enabled]);
+  }, [sourcePane, reading, documentKey, enabled, markSourceScroll]);
+
+  // Explicit outline jumps address both panes by source position. Mapping
+  // either scroll back by interpolation can hide the target beside tall math.
+  return useCallback((offset: number) => {
+    const editor = sourcePane.current && EditorView.findFromDOM(sourcePane.current);
+    const target = reading.current;
+    if (!editor) return;
+    pending.current = undefined;
+    editor.dispatch({ effects: EditorView.scrollIntoView(offset, { y: 'start', yMargin: jumpMargin }) });
+    markSourceScroll(editor);
+    if (target) synchronized.current.set(target, target.scrollTop);
+  }, [sourcePane, reading, markSourceScroll]);
 }

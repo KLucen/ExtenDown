@@ -22,6 +22,9 @@ interface NativeDocument {
   baseSource?: string | null;
 }
 
+interface DocumentOpenError { name: string; reason: string }
+interface WindowStartup { document: NativeDocument; openErrors: DocumentOpenError[] }
+
 export interface DocumentView extends Omit<NativeDocument, 'documentId'> {
   key: number;
   documentId?: string;
@@ -49,6 +52,7 @@ const ERRORS: Record<string, string> = {
   'revision-conflict': '当前修订已变更，请重新载入文档。',
   'path-already-open': '目标文件已在另一个窗口打开。',
   'invalid-utf8': '文档需要使用 UTF-8 编码。',
+  'invalid-source': '文档中含有无法读取的空字符。',
   'file-too-large': '文件超过 2 MiB 上限。编辑后可保留草稿，缩短正文或改用 LF 后再保存。',
   'draft-too-large': '恢复草稿超过 2 MiB。请缩短正文后再保留草稿。',
   'mixed-line-endings-read-only': '混合换行文档为只读。',
@@ -84,6 +88,10 @@ export function errorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error) return error.message;
   if (typeof error === 'string') return ERRORS[error] ?? fallback + '（' + error + '）';
   return fallback;
+}
+
+function openErrorMessage({ name, reason }: DocumentOpenError) {
+  return `无法打开“${name}”。${errorMessage(reason, '读取文档失败。')}`;
 }
 
 function localDocument(name: string, source: string, key: number): DocumentView {
@@ -129,10 +137,10 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
   const editVersion = useRef(0);
   const keyCounter = useRef(0);
   const draftWork = useRef<Promise<unknown>>(Promise.resolve());
-  const dirtyDraft = useRef<string | null>(null);
+  const dirtyDraft = useRef<{ documentId: string; clearing: boolean } | null>(null);
   const draftWaiting = useRef<{ documentId: string; started: number } | null>(null);
   const lastDiskStatus = useRef<WorkspaceDiskStatus>('unchanged');
-  const startup = useRef<Promise<NativeDocument> | null>(null);
+  const startup = useRef<Promise<WindowStartup> | null>(null);
   const protection = useRef({ dirty: false, saving: false });
   const previewInput = useRef(previewInputActive);
   previewInput.current = previewInputActive;
@@ -218,10 +226,15 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
 
     let active = true;
     const nativeWindow = getCurrentWindow();
-    startup.current ??= invoke<NativeDocument | null>('current_document')
-      .then(opened => opened ?? invoke<NativeDocument>('new_markdown'));
-    void startup.current.then(opened => {
-      if (active) applyOpened(opened);
+    const openErrors = listen<DocumentOpenError>('extendown://document-open-error', event => {
+      if (active) setError(openErrorMessage(event.payload));
+    });
+    startup.current ??= openErrors.catch(() => undefined).then(() => invoke<WindowStartup>('current_document'));
+    void startup.current.then(({ document, openErrors }) => {
+      if (!active) return;
+      applyOpened(document);
+      if (document.recovered) setNotice('已恢复上次自动保存的草稿。请确认内容后再保存。');
+      if (openErrors.length) setError(openErrors.map(openErrorMessage).join(' '));
     }, reason => {
       if (active) setError(errorMessage(reason, '无法初始化文档会话。'));
     }).finally(() => {
@@ -249,9 +262,7 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
         }
         await closeWindow();
       }),
-      listen<string>('extendown://document-open-error', event => {
-        if (active) setError(errorMessage(event.payload, '无法打开拖入的文件。'));
-      }),
+      openErrors,
       listen<WorkspaceLocation>('extendown://workspace-location', event => {
         if (active) setWorkspaceLocation(event.payload);
       }),
@@ -280,15 +291,29 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
     }
     const documentId = view.documentId;
     if (!dirty || draftWaiting.current?.documentId !== documentId) draftWaiting.current = null;
-    if (!dirty && dirtyDraft.current !== documentId) return;
-    dirtyDraft.current = dirty ? documentId : null;
+    if (!dirty) {
+      const draft = dirtyDraft.current;
+      if (draft?.documentId !== documentId || draft.clearing) return;
+      // Returning to the save point must invalidate a previous autosave even
+      // if another operation cancels the debounce timer on the next render.
+      draft.clearing = true;
+      draftWork.current = draftWork.current.then(() => invoke('clear_markdown_draft', { documentId }))
+        .then(() => {
+          if (dirtyDraft.current === draft) dirtyDraft.current = null;
+        }).catch(reason => {
+          draft.clearing = false;
+          setError(errorMessage(reason, '无法删除恢复草稿。'));
+        });
+      return;
+    }
+    dirtyDraft.current = { documentId, clearing: false };
+    if (pending) return;
     const started = draftWaiting.current?.started ?? Date.now();
     draftWaiting.current = { documentId, started };
     const timer = window.setTimeout(() => {
       if (operation.current) return;
       draftWaiting.current = null;
-      const command = dirty ? 'write_markdown_draft' : 'clear_markdown_draft';
-      draftWork.current = draftWork.current.then(() => invoke(command, {
+      draftWork.current = draftWork.current.then(() => invoke('write_markdown_draft', {
         documentId, source, revision: view.revision,
       })).catch(reason => {
         setError(errorMessage(reason, '无法更新恢复草稿。'));

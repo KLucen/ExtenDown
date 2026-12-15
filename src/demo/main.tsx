@@ -30,7 +30,7 @@ import { Settings, useExtensions } from './settings';
 import { CommandPalette, EditorSearch, useCommandShortcuts, useShortcuts } from './commands';
 import { WorkspacePanel } from './workspace-panel';
 import { ThemeCompanion } from './theme-companion';
-import { ReadingSearch, usePreviewJump, useSplitScroll } from './preview-navigation';
+import { ReadingSearch, usePreviewNavigation, useSplitScroll } from './preview-navigation';
 import { useReadingSnapshot } from './use-reading-snapshot';
 import './style.css';
 
@@ -109,26 +109,33 @@ function App() {
   const readingSnapshot = useReadingSnapshot(liveReading, activeMode === 'preview' || immediateReadingRevision === revision);
   const previewSource = readingSnapshot.source;
   const readingCurrent = readingSnapshot === liveReading;
-  const outline = useMemo(() => outlineOpen
+  const previewVisible = activeMode !== 'source';
+  const trackHeadings = outlineOpen || previewVisible;
+  const outline = useMemo(() => trackHeadings
     ? projectSourceOutline(sectionsFromSnapshot(parseMarkdownSnapshot(previewSource))) : [],
-  [previewSource, outlineOpen]);
+  [previewSource, trackHeadings]);
   const cursor = useMemo(() => editorSelectionPosition(source, selection.start, selection.end), [source, selection]);
   const resolveImage = session.resolveImage;
   const fenceLanguages = useMemo(() => [
     ...(plugins.markdown.some(item => item.id === extraLanguagesExtension.id) ? EXTRA_FENCE_LANGUAGES : []),
     'mermaid',
   ], [plugins.markdown]);
-  const previewVisible = activeMode !== 'source';
-  const previewJump = usePreviewJump(readingPane, view.key, revision, previewVisible);
-  const pendingOutlineJump = useRef<{ documentKey: number; offset: number } | null>(null);
-  const outlineActiveOffset = selection.direction === 'forward' ? selection.end : selection.start;
-  const activeOutlineKey = outline.findLast(heading => heading.sourceOffset <= outlineActiveOffset)?.key;
+  const { readingOffset, previewJump, followCursor } = usePreviewNavigation(
+    readingPane, view.key, readingSnapshot.revision, previewVisible, outline,
+  );
+  const alignSource = useSplitScroll(sourcePane, readingPane, view.key, activeMode === 'split' && syncScroll && readingCurrent);
+  const pendingOutlineJump = useRef<{ documentKey: number; offset: number; sourceOnly?: boolean } | null>(null);
+  const cursorOffset = selection.direction === 'forward' ? selection.end : selection.start;
+  const outlineActiveOffset = readingOffset ?? cursorOffset;
+  const activeHeading = outline.findLast(heading => heading.sourceOffset <= outlineActiveOffset);
 
   useEffect(() => {
     const target = pendingOutlineJump.current;
     pendingOutlineJump.current = null;
-    if (target?.documentKey === view.key && activeMode === 'preview') previewJump(target.offset, false);
-  }, [source, view.key, activeMode, previewJump]);
+    if (target?.documentKey !== view.key) return;
+    if (activeMode !== 'source' && !target.sourceOnly) previewJump(target.offset, false);
+    if (activeMode !== 'preview') alignSource(target.offset);
+  }, [source, view.key, activeMode, previewJump, alignSource]);
 
   useLayoutEffect(() => {
     const editor = sourcePane.current && EditorView.findFromDOM(sourcePane.current);
@@ -142,6 +149,14 @@ function App() {
 
   function changeMode(next: ViewMode) {
     if (!session.canLeaveInput()) return;
+    const offset = activeHeading?.sourceOffset ?? readingOffset;
+    if (next !== activeMode && readingCurrent && offset !== undefined && offset >= 0) {
+      if (activeMode === 'source' || next === 'source') {
+        pendingOutlineJump.current = { documentKey: view.key, offset };
+      } else if (next === 'split' && syncScroll) {
+        pendingOutlineJump.current = { documentKey: view.key, offset, sourceOnly: true };
+      }
+    }
     setPresentation(false);
     setMode(next);
   }
@@ -204,7 +219,6 @@ function App() {
     action();
   }
 
-  useSplitScroll(sourcePane, readingPane, view.key, activeMode === 'split' && syncScroll && readingCurrent);
   const writable = !mixed && !pending;
 
   function patchSource(patch: SourcePatch, expectedSource: string) {
@@ -214,14 +228,12 @@ function App() {
   }
 
   function navigateOutline(heading: SourceOutlineSection) {
-    if (!readingCurrent || session.currentRevision() !== readingSnapshot.revision) return;
+    if (!readingCurrent || session.currentRevision() !== readingSnapshot.revision || !session.canLeaveInput()) return;
     const offset = heading.sourceOffset;
-    if (activeMode !== 'preview') {
-      jump(offset);
-    } else if (session.canLeaveInput()) {
-      surface.current?.select({ start: offset, end: offset, direction: 'none' });
-      previewJump(offset);
-    }
+    surface.current?.select({ start: offset, end: offset, direction: 'none' }, activeMode === 'source');
+    if (activeMode !== 'preview') surface.current?.focus();
+    if (previewVisible) previewJump(offset, activeMode === 'preview');
+    if (activeMode === 'split') alignSource(offset);
   }
 
   function reorderOutline(from: string, to: string, placement: SectionDropPlacement) {
@@ -232,7 +244,7 @@ function App() {
       return false;
     }
     if (!patchSource(patch, source)) return false;
-    if (activeMode === 'preview') pendingOutlineJump.current = { documentKey: view.key, offset: patch.selection.start };
+    if (previewVisible) pendingOutlineJump.current = { documentKey: view.key, offset: patch.selection.start };
     else surface.current?.select(patch.selection, true);
     return true;
   }
@@ -445,7 +457,7 @@ function App() {
         disabled={formattingActionsDisabled} preserveSelection={formattingSelection === 'preview'}
         onCommand={runFormattingAction} />}
       <main className="shell" data-expanded={outlineOpen} data-presentation={focused}>
-        <DocumentOutline key={view.key} open={outlineOpen} sections={outline} activeKey={activeOutlineKey}
+        <DocumentOutline key={view.key} open={outlineOpen} sections={outline} activeKey={activeHeading?.key}
           reorderEnabled={writable && !focused && readingCurrent} onNavigate={navigateOutline} onReorder={reorderOutline} />
         {desktop && <WorkspacePanel open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} session={session}
           onJumpToPosition={offset => jump(offset)} />}
@@ -479,11 +491,13 @@ function App() {
               onFocus={() => updateSourceFormattingSelection()}>
               <SourceSurface ref={surface} documentKey={String(view.key)} documentName={view.name}
                 value={source} readOnly={mixed || pending} softWrap onChange={(value, next) => {
+                  if (activeMode === 'source' || (activeMode === 'split' && sourcePane.current?.contains(document.activeElement))) followCursor();
                   session.edit(value, next);
                   updateSourceFormattingSelection(next);
                 }}
                 additionalFenceLanguages={fenceLanguages}
                 onSelect={next => {
+                  if (activeMode !== 'preview') followCursor();
                   session.setSelection(next);
                   updateSourceFormattingSelection(next);
                 }} onKeyDown={event => {
@@ -491,8 +505,8 @@ function App() {
                 }} onCommand={runCommand} shortcuts={shortcuts.overrides} />
             </section>
             {activeMode !== 'source' && <section className="pane preview-pane" aria-label="排版预览">
-              <div className="reading-scroll" tabIndex={0} ref={readingPane}>
-                <MarkdownPreview key={view.key} source={previewSource} extensions={plugins.markdown} resolveImage={resolveImage}
+              <div key={view.key} className="reading-scroll" tabIndex={0} ref={readingPane}>
+                <MarkdownPreview source={previewSource} extensions={plugins.markdown} resolveImage={resolveImage}
                   onOpenLink={desktop ? openPreviewLink : undefined}
                   editing={!focused ? editing : undefined} />
               </div>

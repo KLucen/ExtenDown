@@ -47,6 +47,9 @@ pub struct DocumentSession {
     pub document: OpenedDocument,
     pub baseline: [u8; 32],
     pub preferred_line_ending: LineEnding,
+    // The native session outlives a WebView reload. Keep the last successful
+    // autosave separate from the saved document and its disk fingerprint.
+    pub draft_source: Option<String>,
 }
 
 impl DocumentSession {
@@ -65,6 +68,7 @@ impl DocumentSession {
             },
             baseline: digest(&[]),
             preferred_line_ending: LineEnding::Lf,
+            draft_source: None,
         }
     }
 
@@ -81,6 +85,26 @@ impl DocumentSession {
             session.preferred_line_ending = format.line_ending;
         }
         Ok(session)
+    }
+
+    pub fn snapshot(&self) -> CommandResult<OpenedDocument> {
+        let mut document = self.document.clone();
+        if let Some(draft) = &self.draft_source {
+            let (source, format) = serialize_draft(
+                draft,
+                MarkdownFormat {
+                    line_ending: self.preferred_line_ending,
+                    ..document.format
+                },
+            )?;
+            if !document.recovered && document.path.is_some() {
+                document.base_source = Some(document.source);
+            }
+            document.source = source;
+            document.format = format;
+            document.recovered = true;
+        }
+        Ok(document)
     }
 
     pub fn normalize_line_endings(
@@ -162,6 +186,7 @@ impl DocumentSession {
         self.document.recovered = false;
         self.document.base_source = None;
         self.baseline = candidate_digest;
+        self.draft_source = None;
         Ok(self.document.clone())
     }
 }
@@ -170,6 +195,21 @@ impl DocumentSession {
 pub struct DocumentStore {
     pub windows: HashMap<String, DocumentSession>,
     pub workspace_locations: HashMap<String, WorkspaceLocation>,
+    pub startup_errors: Vec<DocumentOpenError>,
+    pub main_ready: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct DocumentOpenError {
+    pub name: String,
+    pub reason: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowStartup {
+    pub document: OpenedDocument,
+    pub open_errors: Vec<DocumentOpenError>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -188,6 +228,24 @@ pub struct WorkspaceLocation {
 }
 
 impl DocumentStore {
+    pub fn startup(&mut self, window: &str) -> CommandResult<WindowStartup> {
+        let document = self
+            .windows
+            .entry(window.to_owned())
+            .or_insert_with(DocumentSession::blank)
+            .snapshot()?;
+        let open_errors = if window == "main" {
+            self.main_ready = true;
+            std::mem::take(&mut self.startup_errors)
+        } else {
+            Vec::new()
+        };
+        Ok(WindowStartup {
+            document,
+            open_errors,
+        })
+    }
+
     pub fn get_mut(&mut self, window: &str, id: &str) -> CommandResult<&mut DocumentSession> {
         self.windows
             .get_mut(window)
@@ -601,7 +659,7 @@ mod tests {
         let mut session = DocumentSession::open(original.clone()).unwrap();
         let drafts = folder.path().join("drafts");
         use crate::recovery::RecoveryDraft;
-        RecoveryDraft::write(&drafts, &session, "# Unsaved\n".into()).unwrap();
+        RecoveryDraft::write(&drafts, &mut session, "# Unsaved\n".into()).unwrap();
         fs::rename(&original, &moved).unwrap();
         assert_eq!(disk_status(&original, session.baseline), "missing");
         assert_eq!(

@@ -1,6 +1,12 @@
 import type { Element, Root } from 'hast';
 import type { collectPreviewEdits } from '../core/preview-edit.ts';
 
+export function expandPreviewAncestors(target: HTMLElement) {
+  for (let parent = target.parentElement; parent; parent = parent.parentElement) {
+    if (parent instanceof HTMLDetailsElement && !parent.open) parent.open = true;
+  }
+}
+
 export interface EmptyPreviewDraft {
   readonly offset: number;
   readonly container?: { readonly tagName: 'li' | 'blockquote'; readonly start: number };

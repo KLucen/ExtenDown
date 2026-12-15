@@ -37,7 +37,14 @@ pub struct RecoveryDraft {
 }
 
 impl RecoveryDraft {
-    pub fn write(directory: &Path, session: &DocumentSession, source: String) -> CommandResult<()> {
+    pub fn write(
+        directory: &Path,
+        session: &mut DocumentSession,
+        source: String,
+    ) -> CommandResult<()> {
+        if session.preferred_line_ending == LineEnding::Mixed {
+            return Err("mixed-line-endings-read-only");
+        }
         if source.len() as u64 > MAX_DOCUMENT_BYTES || source.contains('\0') {
             return Err(if source.contains('\0') {
                 "invalid-source"
@@ -56,7 +63,15 @@ impl RecoveryDraft {
             baseline: session.baseline,
         };
         fs::create_dir_all(directory).map_err(|_| "draft-write-failed")?;
-        draft.persist(directory)
+        draft.persist(directory)?;
+        session.draft_source = Some(draft.source);
+        Ok(())
+    }
+
+    pub fn clear_current(directory: &Path, session: &mut DocumentSession) -> CommandResult<()> {
+        Self::discard(directory, &session.document.document_id)?;
+        session.draft_source = None;
+        Ok(())
     }
 
     fn persist(&self, directory: &Path) -> CommandResult<()> {
@@ -237,14 +252,76 @@ pub fn retarget_recent(directory: &Path, original: &Path, target: &Path) -> Comm
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document::DocumentStore;
+
+    #[test]
+    fn reloading_an_open_window_keeps_the_latest_autosave_and_the_disk_baseline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.md");
+        fs::write(&path, b"\xef\xbb\xbfOriginal\r\n").unwrap();
+        let path = path.canonicalize().unwrap();
+        let mut store = DocumentStore::default();
+        let mut session = DocumentSession::open(path.clone()).unwrap();
+        let id = session.document.document_id.clone();
+        let drafts = directory.path().join("drafts");
+        RecoveryDraft::write(&drafts, &mut session, "First".into()).unwrap();
+        RecoveryDraft::write(&drafts, &mut session, "Second\n".into()).unwrap();
+        store.windows.insert("main".into(), session);
+        fs::write(&path, b"External").unwrap();
+
+        for _ in 0..2 {
+            let document = store.startup("main").unwrap().document;
+            assert_eq!(document.document_id, id);
+            assert!(document.recovered);
+            assert_eq!(document.source, "Second\r\n");
+            assert_eq!(document.base_source.as_deref(), Some("Original\r\n"));
+            assert_eq!(document.format.bom_byte_length, 3);
+        }
+        let session = store.get_mut("main", &id).unwrap();
+        assert_eq!(
+            session.save(path.clone(), "Second\n", 0).err(),
+            Some("external-change")
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"External");
+        assert!(session.snapshot().unwrap().recovered);
+        let copy = directory.path().join("copy.md");
+        session.save(copy.clone(), "Second\n", 0).unwrap();
+        assert_eq!(fs::read(copy).unwrap(), b"\xef\xbb\xbfSecond\r\n");
+        assert!(!session.snapshot().unwrap().recovered);
+    }
+
+    #[test]
+    fn failed_autosave_preserves_the_previous_draft_and_undo_clears_both_copies() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = DocumentSession::blank();
+        let id = session.document.document_id.clone();
+        RecoveryDraft::write(directory.path(), &mut session, "Latest".into()).unwrap();
+        let invalid = directory.path().join("file");
+        fs::write(&invalid, b"occupied").unwrap();
+        assert_eq!(
+            RecoveryDraft::write(&invalid, &mut session, "Failed".into()).err(),
+            Some("draft-write-failed")
+        );
+        assert_eq!(session.snapshot().unwrap().source, "Latest");
+        assert_eq!(
+            RecoveryDraft::read(directory.path(), &id).unwrap().source,
+            "Latest"
+        );
+        RecoveryDraft::clear_current(directory.path(), &mut session).unwrap();
+        let document = session.snapshot().unwrap();
+        assert!(!document.recovered);
+        assert!(document.source.is_empty());
+        assert!(RecoveryDraft::read(directory.path(), &id).is_err());
+    }
 
     #[test]
     fn lists_older_drafts_and_discards_only_the_requested_draft() {
         let directory = tempfile::tempdir().unwrap();
         let ids = (0..22)
             .map(|index| {
-                let session = DocumentSession::blank();
-                RecoveryDraft::write(directory.path(), &session, format!("Draft {index}")).unwrap();
+                let mut session = DocumentSession::blank();
+                RecoveryDraft::write(directory.path(), &mut session, format!("Draft {index}"))
+                    .unwrap();
                 session.document.document_id
             })
             .collect::<Vec<_>>();
@@ -266,10 +343,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let original = directory.path().join("example.md");
         fs::write(&original, b"\xef\xbb\xbf# Base\r\n").unwrap();
-        let session = DocumentSession::open(original.clone()).unwrap();
+        let mut session = DocumentSession::open(original.clone()).unwrap();
         let id = session.document.document_id.clone();
         let drafts = directory.path().join("drafts");
-        RecoveryDraft::write(&drafts, &session, "# Restored\n".into()).unwrap();
+        RecoveryDraft::write(&drafts, &mut session, "# Restored\n".into()).unwrap();
         let restored = RecoveryDraft::read(&drafts, &id)
             .unwrap()
             .restore(true)
@@ -297,9 +374,9 @@ mod tests {
         fs::write(&source, b"# Saved\r\n").unwrap();
         let original = original.canonicalize().unwrap();
         let source = source.canonicalize().unwrap();
-        let session = DocumentSession::open(source.clone()).unwrap();
+        let mut session = DocumentSession::open(source.clone()).unwrap();
         let id = session.document.document_id.clone();
-        RecoveryDraft::write(&drafts, &session, "# Unsaved\n".into()).unwrap();
+        RecoveryDraft::write(&drafts, &mut session, "# Unsaved\n".into()).unwrap();
         drop(session);
 
         let renamed = original.join("renamed.md");
@@ -335,7 +412,7 @@ mod tests {
         session.save(path.clone(), "Single line", 0).unwrap();
         let id = session.document.document_id.clone();
         let drafts = directory.path().join("drafts");
-        RecoveryDraft::write(&drafts, &session, "Unsaved line".into()).unwrap();
+        RecoveryDraft::write(&drafts, &mut session, "Unsaved line".into()).unwrap();
 
         let mut recovered = RecoveryDraft::read(&drafts, &id)
             .unwrap()
@@ -354,13 +431,13 @@ mod tests {
         let original_source = "a\r\n".repeat(line_count);
         fs::write(&original, &original_source).unwrap();
         let original = original.canonicalize().unwrap();
-        let session = DocumentSession::open(original.clone()).unwrap();
+        let mut session = DocumentSession::open(original.clone()).unwrap();
         let mut draft = "a\n".repeat(line_count);
         draft.push_str("end");
         let id = session.document.document_id.clone();
 
         let drafts = directory.path().join("drafts");
-        RecoveryDraft::write(&drafts, &session, draft.clone()).unwrap();
+        RecoveryDraft::write(&drafts, &mut session, draft.clone()).unwrap();
         assert_eq!(RecoveryDraft::list(&drafts).len(), 1);
         let mut restored = RecoveryDraft::read(&drafts, &id)
             .unwrap()
@@ -386,7 +463,7 @@ mod tests {
             .normalize_line_endings(crate::document::LineEnding::Crlf, 0)
             .unwrap();
         let drafts = directory.path().join("drafts");
-        RecoveryDraft::write(&drafts, &session, "# A\nB\n".into()).unwrap();
+        RecoveryDraft::write(&drafts, &mut session, "# A\nB\n".into()).unwrap();
         assert_eq!(fs::read(&original).unwrap(), bytes);
 
         let mut recovered = RecoveryDraft::read(&drafts, &draft.document_id)

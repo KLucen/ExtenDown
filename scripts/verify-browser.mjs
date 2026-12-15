@@ -43,6 +43,181 @@ try {
   const channel = process.env.PLAYWRIGHT_CHANNEL;
   browser = await chromium.launch(channel ? { channel } : {});
 
+  await test('reading scroll tracks the visible outline without moving the caret or opening collapsed branches', async () => {
+    const page = await browser.newPage({ viewport: { width: 1240, height: 720 } });
+    try {
+      const matrix = '$$\\begin{matrix}' + Array.from({ length: 10 }, (_, i) => i).join('\\\\') + '\\end{matrix}$$';
+      const chapters = Array.from({ length: 60 }, (_, i) =>
+        [`## 习题 ${i}`, matrix, '### 解题思路', '正文', '> ### 引用中的标题', matrix].join('\n\n'));
+      const source = ['# 讲义', ...chapters, '## 附录', '## 结束'].join('\r\n\r\n');
+      const reading = await openDocument(page, '\uFEFF' + source);
+      const headings = reading.locator('article > :is(h1,h2,h3)');
+      const outline = page.locator('.outline-scroll');
+      const modes = page.getByRole('group', { name: '编辑视图' });
+      const scrollToHeading = index => headings.nth(index).evaluate(heading => {
+        const pane = heading.closest('.reading-scroll');
+        pane.scrollTop += heading.getBoundingClientRect().top - pane.getBoundingClientRect().top - 12;
+      });
+      async function expectCurrent(index) {
+        await page.waitForFunction(index => {
+          const current = document.querySelector('.outline-link[aria-current="location"]');
+          if (current?.dataset.outlineKey !== String(index)) return false;
+          const bounds = current.closest('.outline-scroll').getBoundingClientRect();
+          const row = current.getBoundingClientRect();
+          return row.height > 0 && row.top >= bounds.top && row.bottom <= bounds.bottom;
+        }, index, { timeout: 5000 });
+      }
+      await expectCurrent(0);
+      const caret = page.locator('.statusbar span').first();
+      const before = await caret.textContent();
+      await scrollToHeading(92);
+      await expectCurrent(92);
+      assert.equal(await caret.textContent(), before);
+      await outline.locator('[data-outline-row="91"] .outline-disclosure').click();
+      await expectCurrent(91);
+      await scrollToHeading(24);
+      await expectCurrent(24);
+      await scrollToHeading(92);
+      await expectCurrent(91);
+      assert.equal(await outline.locator('[data-outline-row="91"] .outline-disclosure').getAttribute('aria-expanded'), 'false');
+      await outline.locator('[data-outline-key="53"]').click();
+      // Wait for CodeMirror to replace its estimated line heights and the
+      // resulting scroll events to settle before checking both panes.
+      await page.waitForFunction(() => [...document.querySelectorAll('.cm-line')].some(line => {
+        const bounds = line.closest('.cm-scroller').getBoundingClientRect();
+        const top = line.getBoundingClientRect().top;
+        return line.textContent === '## 习题 26' && top >= bounds.top && top < bounds.bottom;
+      }), null, { timeout: 5000 });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await expectCurrent(53);
+      const top = await headings.nth(53).evaluate(heading =>
+        heading.getBoundingClientRect().top - heading.closest('.reading-scroll').getBoundingClientRect().top);
+      assert.ok(Math.abs(top - 16) <= 1);
+      await page.getByRole('button', { name: '同步滚动' }).click();
+      await scrollToHeading(104);
+      await expectCurrent(104);
+      await modes.getByRole('button', { name: '预览', exact: true }).click();
+      await page.getByRole('button', { name: '收起文档目录' }).click();
+      await scrollToHeading(40);
+      await page.getByRole('button', { name: '展开文档目录' }).click();
+      await expectCurrent(40);
+      const previousSelection = await caret.textContent();
+      await modes.getByRole('button', { name: '源码', exact: true }).click();
+      await expectCurrent(40);
+      await page.waitForFunction(() => [...document.querySelectorAll('.cm-line')].some(line => {
+        const bounds = line.closest('.cm-scroller').getBoundingClientRect();
+        const top = line.getBoundingClientRect().top;
+        return line.textContent === '### 解题思路' && top >= bounds.top && top < bounds.top + 45;
+      }), null, { timeout: 5000 });
+      assert.equal(await caret.textContent(), previousSelection);
+      await modes.getByRole('button', { name: '预览', exact: true }).click();
+      await expectCurrent(40);
+      // A scaled WebView2 can report a small remaining gap even at its limit.
+      await page.locator('.reading-scroll').evaluate(pane => {
+        pane.scrollTop = pane.scrollHeight - pane.clientHeight - 2;
+      });
+      await expectCurrent(122);
+      await page.locator('.reading-scroll').evaluate(pane => { pane.scrollTop = pane.scrollHeight; });
+      await expectCurrent(122);
+      await outline.locator('[data-outline-key="121"]').click();
+      await expectCurrent(121);
+      await page.locator('input[type=file]').setInputFiles({
+        name: 'next.md', mimeType: 'text/markdown', buffer: Buffer.from(source.replace('# 讲义', '# 新文档')),
+      });
+      await reading.getByRole('heading', { name: '新文档' }).waitFor();
+      await expectCurrent(0);
+      assert.equal(await page.locator('.reading-scroll').evaluate(pane => pane.scrollTop), 0);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await test('a document first opened in preview keeps its heading when the source becomes visible', async () => {
+    const page = await browser.newPage();
+    try {
+      const modes = page.getByRole('group', { name: '编辑视图' });
+      const reading = await openDocument(page, '# 介绍');
+      await modes.getByRole('button', { name: '预览', exact: true }).click();
+      const source = Array.from({ length: 100 }, (_, i) => '## 第 ' + i + ' 节\n\n' + '内容\n\n'.repeat(8)).join('');
+      await page.locator('input[type=file]').setInputFiles({
+        name: 'long.md', mimeType: 'text/markdown', buffer: Buffer.from(source),
+      });
+      const section = i => '第 ' + i + ' 节';
+      const checkSource = i => page.waitForFunction(title => [...document.querySelectorAll('.cm-line')].some(line => {
+        const bounds = line.closest('.cm-scroller').getBoundingClientRect();
+        const top = line.getBoundingClientRect().top;
+        return line.textContent === '## ' + title && top >= bounds.top && top < bounds.bottom;
+      }), section(i), { timeout: 5000 });
+      await page.locator('[data-outline-key="90"]').click();
+      await page.getByRole('button', { name: '收起文档目录' }).click();
+      await modes.getByRole('button', { name: '源码', exact: true }).click();
+      await checkSource(90);
+      await modes.getByRole('button', { name: '预览', exact: true }).click();
+      await page.getByRole('button', { name: '展开文档目录' }).click();
+      await page.locator('[data-outline-key="90"][aria-current]').waitFor({ timeout: 5000 });
+      await reading.getByRole('heading', { name: section(53), exact: true }).evaluate(h => h.scrollIntoView());
+      await page.locator('[data-outline-key="53"][aria-current]').waitFor({ timeout: 5000 });
+      await modes.getByRole('button', { name: '并排', exact: true }).click();
+      await checkSource(53);
+      assert.equal(await page.locator('.outline-link[aria-current]').textContent(), section(53));
+    } finally {
+      await page.close();
+    }
+  });
+
+  await test('navigation expands a hidden heading and ignores headings inside quotes', async () => {
+    const page = await browser.newPage();
+    try {
+      const source = ['# 题目', '[答案](#参考答案)', '> ## 引用标题', '<details><summary>展开</summary>',
+        '## 参考答案', '正文', '</details>', '## 结束', '尾段\n\n'.repeat(40)].join('\n\n');
+      const reading = await openDocument(page, source);
+      await page.getByRole('group', { name: '编辑视图' }).getByRole('button', { name: '预览', exact: true }).click();
+      const answer = reading.getByRole('heading', { name: '参考答案' });
+      await page.locator('.outline-link').getByText('参考答案', { exact: true }).click();
+      await answer.waitFor();
+      assert.equal(await page.locator('.outline-link[aria-current]').textContent(), '参考答案');
+      await reading.locator('summary').click();
+      await reading.getByRole('link', { name: '答案' }).click();
+      await answer.waitFor();
+      assert.equal(await page.locator('.outline-link').count(), 3);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await test('formula fences and pipes preserve the outline, table headings and exported HTML', async () => {
+    const page = await browser.newPage();
+    try {
+      const source = ['# 开始', '$$\nx^2\n$$。', '## 表格', '| $T|_W$ | $W$ |\n| --- | --- |\n| $a|b$ | 后续内容 |',
+        '$$\n未闭合', '## 最后一节', '说明 $x$', '$$\ny\n$$'].join('\r\n\r\n');
+      const reading = await openDocument(page, source);
+      await reading.getByRole('heading', { name: '最后一节' }).waitFor({ timeout: 5000 });
+      assert.deepEqual(await page.locator('.outline-link').allTextContents(), ['开始', '表格', '最后一节']);
+      assert.deepEqual(await reading.locator('th math annotation').allTextContents(), ['T|_W', 'W']);
+      assert.equal(await reading.locator('td').last().textContent(), '后续内容');
+      assert.deepEqual(await reading.locator('math annotation').allTextContents(), ['x^2', 'T|_W', 'W', 'a|b', 'x', 'y']);
+      assert.match(await reading.locator('article').textContent(), /。/u);
+
+      await page.getByRole('button', { name: '导出', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: '导出文档' });
+      await dialog.getByRole('radio', { name: 'HTML', exact: true }).check();
+      const download = page.waitForEvent('download');
+      await dialog.getByRole('button', { name: '导出 HTML' }).click();
+      const html = (await readDownload(await download)).toString();
+      const exported = await page.evaluate(markup => {
+        const document = new DOMParser().parseFromString(markup, 'text/html');
+        return {
+          headings: [...document.querySelectorAll('h2')].map(h => h.textContent),
+          formulas: document.querySelectorAll('math').length,
+          headers: document.querySelectorAll('th math').length,
+        };
+      }, html);
+      assert.deepEqual(exported, { headings: ['表格', '最后一节'], formulas: 6, headers: 2 });
+    } finally {
+      await page.close();
+    }
+  });
+
   await test('Mermaid figures survive preview layout and invalid diagrams retain source', async () => {
     const page = await browser.newPage();
     try {
@@ -202,6 +377,48 @@ try {
       await page.getByRole('dialog', { name: '移除损坏的插件记录' }).getByRole('button', { name: '移除记录' }).click();
       await remove.waitFor({ state: 'detached' });
       await healthyPlugin.getByRole('button', { name: '停用', exact: true }).waitFor();
+    } finally {
+      await page.close();
+    }
+  });
+
+  await test('PDF and images include nested disclosures without changing the reader or HTML', async () => {
+    const { PDFDocument } = await import('pdf-lib');
+    const page = await browser.newPage();
+    try {
+      const source = ['<details><summary>题解</summary>', '<details><summary>推导</summary>',
+        '## 参考答案', '计算结果 $1+1=2$。', '</details>', '</details>', '## 总结'].join('\n\n');
+      async function save(format) {
+        await page.getByRole('button', { name: '导出', exact: true }).click();
+        const dialog = page.getByRole('dialog', { name: '导出文档' });
+        await dialog.getByRole('radio', { name: format, exact: true }).check();
+        if (format !== 'HTML') await dialog.getByLabel('清晰度').selectOption('1');
+        if (format === 'PDF') {
+          await dialog.getByRole('img', { name: '第 1 页排版' }).waitFor();
+          assert.equal(await dialog.locator('.export-pages [role=status]').textContent(), '1 / 1');
+        }
+        const download = page.waitForEvent('download');
+        await dialog.getByRole('button', { name: '导出 ' + format }).click();
+        const bytes = await readDownload(await download);
+        await dialog.waitFor({ state: 'hidden' });
+        return bytes;
+      }
+      const reading = await openDocument(page, source);
+      await reading.locator('summary').first().click();
+      const png = await save('PNG');
+      const jpg = await save('JPG');
+      const pdf = await PDFDocument.load(await save('PDF'));
+      assert.equal(pdf.getPageCount(), 1);
+      assert.deepEqual(await reading.locator('details').evaluateAll(items => items.map(item => item.open)), [true, false]);
+      const html = (await save('HTML')).toString();
+      assert.equal(html.match(/<details>/gu)?.length, 2);
+      await openDocument(page, source.replaceAll('<details>', '<details open>'));
+      await reading.getByRole('heading', { name: '参考答案' }).waitFor();
+      assert.ok(png.equals(await save('PNG')));
+      assert.ok(jpg.equals(await save('JPG')));
+      await openDocument(page, source.replace('1+1=2', '2+2=4'));
+      await reading.getByRole('heading', { name: '总结' }).waitFor();
+      assert.ok(!png.equals(await save('PNG')));
     } finally {
       await page.close();
     }

@@ -26,7 +26,7 @@ import { ReaderEditableBlock, readerCaretOffset } from './reader-editable-block'
 import { ReaderMarkdown } from './reader-markdown';
 import { PreviewTableEditor } from './preview-table-editor';
 import { PreviewCodeBlock } from './preview-code-block';
-import { addPreviewAnchors, buildPreviewLayout, type EmptyPreviewDraft } from './preview-layout';
+import { addPreviewAnchors, buildPreviewLayout, expandPreviewAncestors, type EmptyPreviewDraft } from './preview-layout';
 import './preview-edit.css';
 
 const extensionLabels = { 'wiki-link': 'Wiki 链接', directive: '指令语法' } as const;
@@ -788,6 +788,7 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
           event.preventDefault();
           const target = event.currentTarget.ownerDocument.getElementById(anchor);
           if (!target || !article.current?.contains(target)) return;
+          expandPreviewAncestors(target);
           target.focus({ preventScroll: true });
           target.scrollIntoView({ block: 'start' });
         }}>{children}</a>;

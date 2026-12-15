@@ -99,7 +99,28 @@ export function DocumentOutline({ open, sections, activeKey, reorderEnabled, onN
     }
   }, [sections]);
 
-  const current = activeKey === undefined ? undefined : byKey.get(activeKey);
+  let current = activeKey === undefined ? undefined : byKey.get(activeKey);
+  for (let parent = current?.parent; parent; parent = parent.parent) {
+    if (collapsed.has(parent.identity)) current = parent;
+  }
+  const visibleKey = current?.heading.key;
+  useLayoutEffect(() => {
+    const area = scrollArea.current;
+    if (!area || !open || visibleKey === undefined) return;
+    const row = area.querySelector<HTMLElement>(`[data-outline-row="${CSS.escape(visibleKey)}"]`);
+    if (!row) return;
+    const reveal = () => {
+      if (drag.current) return;
+      const bounds = area.getBoundingClientRect();
+      const item = row.getBoundingClientRect();
+      if (item.top < bounds.top) area.scrollTop += item.top - bounds.top - 6;
+      else if (item.bottom > bounds.bottom) area.scrollTop += item.bottom - bounds.bottom + 6;
+    };
+    reveal();
+    const resize = new ResizeObserver(reveal);
+    resize.observe(area);
+    return () => resize.disconnect();
+  }, [open, visibleKey, collapsed, sections]);
   const canReorder = reorderEnabled && [...byKey.values()].some(item => item.next);
 
   useEffect(() => {
@@ -217,11 +238,10 @@ export function DocumentOutline({ open, sections, activeKey, reorderEnabled, onN
         const expandable = item.children.length > 0;
         const expanded = expandable && !collapsed.has(item.identity);
         const movable = canReorder && Boolean(item.previous || item.next);
-        const activeDescendant = !expanded && current && current.index > item.index && current.index < item.end;
         return <li key={item.identity} className="outline-item" data-moving={dragging === item || undefined}
           data-drop={target?.item === item ? target.placement : undefined}>
           <div className="outline-row" data-outline-row={heading.key} data-active={item === current || undefined}
-            data-active-descendant={activeDescendant || undefined} data-root={!parent || undefined}>
+            data-root={!parent || undefined}>
             {expandable ? <button type="button" className="outline-disclosure" aria-expanded={expanded}
               aria-label={`${expanded ? '收起' : '展开'}${title}的子章节`}
               aria-controls={`outline-branch-${heading.key}`} onClick={() => toggle(item)} />
@@ -244,7 +264,7 @@ export function DocumentOutline({ open, sections, activeKey, reorderEnabled, onN
     data-reordering={dragging && byKey.get(dragging.heading.key) === dragging || undefined}>
     <h2 id="outline-title" className="outline-title">文档目录</h2>
     <nav className="outline-scroll" aria-labelledby="outline-title" ref={scrollArea}>
-      {roots.length ? render(roots) : <p className="outline-empty">文档暂无标题</p>}
+      {open && (roots.length ? render(roots) : <p className="outline-empty">文档暂无标题</p>)}
     </nav>
     {canReorder && <p className="outline-help" title="聚焦标题后，按 Alt + ↑ 或 Alt + ↓ 移动章节">拖动手柄调整同级章节顺序</p>}
   </aside>;

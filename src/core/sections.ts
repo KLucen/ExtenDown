@@ -64,12 +64,14 @@ interface MutableSection {
 /** The reader and structural validator must use the same fragment identities. */
 export function sectionFragmentIds(tree: SectionTree): string[] {
   const used = new Set<string>();
+  const nextSuffix = new Map<string, number>();
   return tree.sections.map((section) => {
     const base = section.title.toLocaleLowerCase()
       .replace(/[^\p{L}\p{N}\s-]/gu, '').trim().replace(/\s+/g, '-') || 'section';
     let candidate = base;
-    let suffix = 1;
+    let suffix = nextSuffix.get(base) ?? 1;
     while (used.has(candidate)) candidate = `${base}-${suffix++}`;
+    nextSuffix.set(base, suffix);
     used.add(candidate);
     return candidate;
   });

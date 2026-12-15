@@ -55,6 +55,11 @@ test('fragment lookup accepts only titles in the current source, including dupli
   }
 });
 
+test('numbered headings keep their fragment IDs when they collide with duplicate titles', () => {
+  const { headingIds } = buildPreviewProjection('# A\n# A-1\n# A\n# A-2\n# A\n# A-1');
+  assert.deepEqual([...headingIds.values()], ['a', 'a-1', 'a-2', 'a-2-1', 'a-3', 'a-1-1']);
+});
+
 test('workspace links locate the matching heading after loading a document with CRLF', () => {
   const source = '\uFEFF# 中文\r\n\r\n## 中文\r\n';
   const line = markdownAnchorLine(source, encodeURIComponent('中文-1'));

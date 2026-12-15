@@ -79,12 +79,25 @@ function highlight(parent: Element, extra: boolean) {
   }
 }
 
+// Keep punctuation following a display fence beside the expression, outside
+// the TeX source and the annotation used for copying the original formula.
+function appendMathPunctuation(formula: Element, punctuation: string) {
+  const semantics = formula.children[0];
+  if (semantics?.type !== 'element' || semantics.tagName !== 'semantics' || !semantics.children.length) return;
+  semantics.children[0] = {
+    type: 'element', tagName: 'mrow', properties: {},
+    children: [semantics.children[0], {
+      type: 'element', tagName: 'mtext', properties: {}, children: [{ type: 'text', value: punctuation }],
+    }],
+  };
+}
+
 export function applyReadingExtensions(root: Root, snapshot: MarkdownSnapshot, options: ReadingOptions): Root {
-  const equations = new Map<number, { readonly source: string; readonly display: boolean }>();
+  const equations = new Map<number, Extract<Nodes, { type: 'math' | 'inlineMath' }>>();
   const collect = (node: Nodes): void => {
     if (node.type === 'inlineMath' || node.type === 'math') {
       const offset = node.position?.start.offset;
-      if (offset !== undefined) equations.set(offset, { source: node.value, display: node.type === 'math' });
+      if (offset !== undefined) equations.set(offset, node);
     }
     if ('children' in node) node.children.forEach(collect);
   };
@@ -96,8 +109,14 @@ export function applyReadingExtensions(root: Root, snapshot: MarkdownSnapshot, o
       if (node.type !== 'element') continue;
       const offset = node.position?.start.offset;
       const equation = offset === undefined ? undefined : equations.get(offset);
-      if (equation && node.tagName === (equation.display ? 'pre' : 'code')) {
-        const rendered = renderMath(equation.source, equation.display);
+      if (equation && node.tagName === (equation.type === 'math' ? 'pre' : 'code')) {
+        const rendered = renderMath(equation.value, equation.type === 'math');
+        const end = equation.position?.end.offset;
+        if (equation.type === 'math' && end !== undefined) {
+          const suffix = snapshot.body.slice(snapshot.body.lastIndexOf('$', end - 1) + 1, end).trim();
+          if (suffix && rendered) appendMathPunctuation(rendered, suffix);
+          if (suffix && !rendered) node.children.push({ type: 'text', value: suffix });
+        }
         if (rendered) {
           rendered.position = node.position;
           parent.children[index] = rendered;

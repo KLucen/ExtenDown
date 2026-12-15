@@ -10,9 +10,9 @@ mod workspace;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use document::{
-    CommandResult, DocumentSession, DocumentStore, LineEnding, OpenedDocument, WorkspaceLocation,
-    WorkspacePosition, bounded_read, existing_document_path, publish, save_document_path,
-    supported_path,
+    CommandResult, DocumentOpenError, DocumentSession, DocumentStore, LineEnding, OpenedDocument,
+    WindowStartup, WorkspaceLocation, WorkspacePosition, bounded_read, existing_document_path,
+    publish, save_document_path, supported_path,
 };
 use percent_encoding::percent_decode_str;
 use recovery::{DraftSummary, RecentDocument, RecoveryDraft};
@@ -137,11 +137,28 @@ fn open_canonical_path(
     Ok(Some(document))
 }
 
+fn report_open_error(app: &AppHandle, origin: &str, path: &Path, reason: &'static str) {
+    let error = DocumentOpenError {
+        name: document::filename(path),
+        reason,
+    };
+    // Only the first main-window handshake consumes startup failures. Other
+    // windows can start earlier when several files were passed together.
+    if origin == "main"
+        && let Ok(mut store) = lock_store(app)
+        && !store.main_ready
+    {
+        store.startup_errors.push(error);
+        return;
+    }
+    let _ = app.emit_to(origin, "extendown://document-open-error", error);
+}
+
 fn open_external_paths(app: AppHandle, paths: Vec<PathBuf>, origin: String) {
     tauri::async_runtime::spawn_blocking(move || {
         for path in paths {
             if let Err(error) = open_path(&app, &path, None) {
-                let _ = app.emit_to(&origin, "extendown://document-open-error", error);
+                report_open_error(&app, &origin, &path, error);
             }
         }
     });
@@ -161,12 +178,8 @@ fn argument_paths(args: impl IntoIterator<Item = PathBuf>, cwd: &Path) -> Vec<Pa
 }
 
 #[tauri::command]
-fn current_document(window: WebviewWindow) -> CommandResult<Option<OpenedDocument>> {
-    let store = lock_store(window.app_handle())?;
-    Ok(store
-        .windows
-        .get(window.label())
-        .map(|session| session.document.clone()))
+fn current_document(window: WebviewWindow) -> CommandResult<WindowStartup> {
+    lock_store(window.app_handle())?.startup(window.label())
 }
 
 #[tauri::command]
@@ -284,19 +297,22 @@ async fn save_markdown(
     let saved = {
         let mut store = lock_store(app)?;
         let session = store.get_mut(window.label(), &document_id)?;
-        session
+        let saved = session
             .document
             .path
             .clone()
             .map(|path| session.save(path, &source, revision))
-            .transpose()?
+            .transpose()?;
+        if saved.is_some()
+            && let Ok(directory) = draft_dir(app)
+        {
+            let _ = RecoveryDraft::discard(&directory, &document_id);
+        }
+        saved
     };
     let Some(document) = saved else {
         return save_as(&window, Some(&document_id), &source, revision).await;
     };
-    if let Ok(directory) = draft_dir(app) {
-        let _ = RecoveryDraft::discard(&directory, &document.document_id);
-    }
     Ok(Some(document))
 }
 
@@ -362,8 +378,8 @@ fn write_markdown_draft(
 fn clear_markdown_draft(window: WebviewWindow, document_id: String) -> CommandResult<()> {
     let app = window.app_handle();
     let mut store = lock_store(app)?;
-    store.get_mut(window.label(), &document_id)?;
-    RecoveryDraft::discard(&draft_dir(app)?, &document_id)
+    let session = store.get_mut(window.label(), &document_id)?;
+    RecoveryDraft::clear_current(&draft_dir(app)?, session)
 }
 
 #[tauri::command]
@@ -578,7 +594,7 @@ fn main() {
             let mut paths = paths.into_iter();
             if let Some(first) = paths.next() {
                 if let Err(error) = open_path(app.handle(), &first, Some("main")) {
-                    eprintln!("ExtenDown: {error}");
+                    report_open_error(app.handle(), "main", &first, error);
                 }
             }
             let rest = paths.collect::<Vec<_>>();
@@ -669,6 +685,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_errors_reach_the_main_window_once_even_when_other_windows_open_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.md");
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        let reason = DocumentSession::open(path.clone()).err().unwrap();
+        let mut store = DocumentStore::default();
+        store.startup_errors.push(DocumentOpenError {
+            name: document::filename(&path),
+            reason,
+        });
+        assert!(store.startup("other").unwrap().open_errors.is_empty());
+        let first = store.startup("main").unwrap();
+        assert_eq!(first.open_errors.len(), 1);
+        assert_eq!(first.open_errors[0].name, "bad.md");
+        assert_eq!(first.open_errors[0].reason, "invalid-utf8");
+        assert!(first.document.path.is_none());
+        let again = store.startup("main").unwrap();
+        assert!(again.open_errors.is_empty());
+        assert_eq!(again.document.document_id, first.document.document_id);
+    }
 
     #[test]
     fn linked_images_stay_inside_the_document_directory() {

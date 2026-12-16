@@ -112,6 +112,8 @@ try {
       assert.equal(await caret.textContent(), previousSelection);
       await modes.getByRole('button', { name: '预览', exact: true }).click();
       await expectCurrent(40);
+      // The initial batches have their own temporary scroll limit.
+      await headings.nth(122).waitFor();
       // A scaled WebView2 can report a small remaining gap even at its limit.
       await page.locator('.reading-scroll').evaluate(pane => {
         pane.scrollTop = pane.scrollHeight - pane.clientHeight - 2;
@@ -148,18 +150,43 @@ try {
         const top = line.getBoundingClientRect().top;
         return line.textContent === '## ' + title && top >= bounds.top && top < bounds.bottom;
       }), section(i), { timeout: 5000 });
-      await page.locator('[data-outline-key="90"]').click();
-      await page.getByRole('button', { name: '收起文档目录' }).click();
-      await modes.getByRole('button', { name: '源码', exact: true }).click();
+      // Dispatch the three clicks without waiting for the next preview batch.
+      await page.locator('[data-outline-key="90"]').evaluate(async button => {
+        button.click();
+        await Promise.resolve();
+        document.querySelector('[aria-label="收起文档目录"]').click();
+        await Promise.resolve();
+        document.querySelector('.status-view-modes [aria-label="源码"]').click();
+      });
       await checkSource(90);
       await modes.getByRole('button', { name: '预览', exact: true }).click();
       await page.getByRole('button', { name: '展开文档目录' }).click();
       await page.locator('[data-outline-key="90"][aria-current]').waitFor({ timeout: 5000 });
+      await page.waitForFunction(() => {
+        const heading = document.querySelectorAll('.reading-scroll h2')[90];
+        if (!heading) return false;
+        const bounds = heading.closest('.reading-scroll').getBoundingClientRect();
+        const rect = heading.getBoundingClientRect();
+        return rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+      }, null, { timeout: 5000 });
       await reading.getByRole('heading', { name: section(53), exact: true }).evaluate(h => h.scrollIntoView());
       await page.locator('[data-outline-key="53"][aria-current]').waitFor({ timeout: 5000 });
       await modes.getByRole('button', { name: '并排', exact: true }).click();
       await checkSource(53);
       assert.equal(await page.locator('.outline-link[aria-current]').textContent(), section(53));
+
+      // A reader who scrolls elsewhere while a jump waits for more blocks
+      // should still be there once the destination finishes rendering.
+      await modes.getByRole('button', { name: '源码', exact: true }).click();
+      await modes.getByRole('button', { name: '预览', exact: true }).evaluate(async button => {
+        button.click();
+        await Promise.resolve();
+        document.querySelector('[data-outline-key="90"]').click();
+        await Promise.resolve();
+        document.querySelectorAll('.reading-scroll h2')[1].scrollIntoView();
+      });
+      await reading.getByRole('heading', { name: section(99), exact: true }).waitFor();
+      await page.locator('[data-outline-key="1"][aria-current]').waitFor({ timeout: 5000 });
     } finally {
       await page.close();
     }
@@ -302,6 +329,38 @@ try {
       const parts = unzipSync(await readDownload(await zipDownload));
       assert.ok(Object.keys(parts).length > 1);
       assert.deepEqual(pngSize(parts['page-001.png']), expected);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await test('replacement feedback expires on edits and replacement text stays with its document', async () => {
+    const page = await browser.newPage();
+    try {
+      const reading = await openDocument(page, '# 第一份\n\nalpha alpha');
+      await reading.getByRole('heading', { name: '第一份' }).waitFor();
+      await page.getByRole('button', { name: '查找', exact: true }).click();
+      await page.getByRole('button', { name: '替换', exact: true }).click();
+      const form = page.getByRole('form', { name: '查找替换' });
+      await form.getByLabel('查找源码文字').fill('alpha');
+      const replacement = form.getByLabel('替换为');
+      await replacement.fill('beta');
+      const replaceAll = form.getByRole('button', { name: '全部替换' });
+      await replaceAll.click();
+      await form.getByText('已替换 2 处').waitFor({ timeout: 5000 });
+      await page.locator('.cm-content').press('Control+z');
+      await form.getByText('2 处匹配').waitFor({ timeout: 5000 });
+      assert.equal(await replacement.inputValue(), 'beta');
+      await replaceAll.click();
+      await form.getByText('已替换 2 处').waitFor({ timeout: 5000 });
+      await page.locator('input[type=file]').setInputFiles({
+        name: 'next.md', mimeType: 'text/markdown', buffer: Buffer.from('# 第二份\n\nalpha'),
+      });
+      await page.getByRole('button', { name: '丢弃并切换' }).click();
+      await reading.getByRole('heading', { name: '第二份' }).waitFor();
+      assert.equal(await replacement.inputValue(), '');
+      assert.equal(await form.getByLabel('查找源码文字').inputValue(), 'alpha');
+      assert.equal(await form.getByRole('status').textContent(), '1 处匹配');
     } finally {
       await page.close();
     }

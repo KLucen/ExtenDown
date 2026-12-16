@@ -99,7 +99,11 @@ export function usePreviewNavigation(reading: RefObject<HTMLDivElement | null>, 
   // Several headings at the end can share the same clamped scroll position.
   // Keep an explicit choice until the reader actually moves away from it.
   const pinned = useRef<{ container: HTMLElement; top: number; target?: HTMLElement } | null>(null);
-  const pending = useRef<MutationObserver | null>(null);
+  const pending = useRef<{ observer: MutationObserver; top: number } | null>(null);
+  const cancelJump = useCallback(() => {
+    pending.current?.observer.disconnect();
+    pending.current = null;
+  }, []);
   useLayoutEffect(() => {
     setReadingOffset(undefined);
   }, [documentKey]);
@@ -107,10 +111,9 @@ export function usePreviewNavigation(reading: RefObject<HTMLDivElement | null>, 
     pinned.current = null;
   }, [documentKey, enabled]);
   useLayoutEffect(() => () => {
-    pending.current?.disconnect();
-    pending.current = null;
+    cancelJump();
     if (pinned.current?.target) pinned.current = null;
-  }, [documentKey, revision, enabled]);
+  }, [documentKey, revision, enabled, cancelJump]);
 
   useLayoutEffect(() => {
     const container = reading.current;
@@ -126,6 +129,12 @@ export function usePreviewNavigation(reading: RefObject<HTMLDivElement | null>, 
     let frame = 0;
     const measure = () => {
       frame = 0;
+      // A partial preview cannot tell us which distant heading was selected.
+      // Only a new scroll should supersede the jump while that heading loads.
+      if (pending.current) {
+        if (Math.abs(container.scrollTop - pending.current.top) < 1) return;
+        cancelJump();
+      }
       const pin = pinned.current;
       if (pin?.container === container && Math.abs(container.scrollTop - pin.top) < 1 &&
           (!pin.target || (pin.target.isConnected && !pin.target.closest('details:not([open])')))) {
@@ -157,17 +166,17 @@ export function usePreviewNavigation(reading: RefObject<HTMLDivElement | null>, 
       mutations.disconnect();
       resize.disconnect();
     };
-  }, [reading, documentKey, enabled, sections]);
+  }, [reading, documentKey, enabled, sections, cancelJump]);
 
   function followCursor() {
+    cancelJump();
     const container = reading.current;
     pinned.current = container && { container, top: container.scrollTop };
     setReadingOffset(undefined);
   }
 
   const previewJump = useCallback((offset: number, focus = true) => {
-    pending.current?.disconnect();
-    pending.current = null;
+    cancelJump();
     const container = reading.current;
     if (!container) return;
     const reveal = () => {
@@ -181,15 +190,17 @@ export function usePreviewNavigation(reading: RefObject<HTMLDivElement | null>, 
       return true;
     };
     if (reveal()) return;
+    // Switching to source before the next chunk paints must use this offset.
+    pinned.current = null;
+    setReadingOffset(offset);
+    const top = container.scrollTop;
     const observer = new MutationObserver(() => {
-      if (reveal()) {
-        observer.disconnect();
-        if (pending.current === observer) pending.current = null;
-      }
+      // The mutation may arrive before the scroll event's animation frame.
+      if (Math.abs(container.scrollTop - top) >= 1 || reveal()) cancelJump();
     });
     observer.observe(container, { childList: true, subtree: true });
-    pending.current = observer;
-  }, [reading]);
+    pending.current = { observer, top };
+  }, [reading, cancelJump]);
   return { readingOffset, previewJump, followCursor };
 }
 

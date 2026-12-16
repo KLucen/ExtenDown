@@ -224,6 +224,8 @@ export function ShortcutSettings({ shortcuts, commands = coreCommands }: {
 export interface EditorSearchProps {
   readonly mode: 'find' | 'replace';
   readonly source: string;
+  readonly revision: number;
+  readonly readRevision: () => number;
   readonly query: string;
   readonly onQueryChange: (query: string) => void;
   readonly selection: EditorSelection;
@@ -236,15 +238,21 @@ export interface EditorSearchProps {
   readonly onModeChange?: (mode: 'find' | 'replace') => void;
 }
 
-export function EditorSearch({ mode, source, query, onQueryChange, selection, readSource, onSelect, onPatch, onReplaceAll, readOnly, onClose, onModeChange }: EditorSearchProps) {
+export function EditorSearch({ mode, source, revision, readRevision, query, onQueryChange, selection, readSource, onSelect, onPatch, onReplaceAll, readOnly, onClose, onModeChange }: EditorSearchProps) {
   const input = useRef<HTMLInputElement>(null);
   const [replacement, setReplacement] = useState('');
-  const [message, setMessage] = useState('');
+  const [feedback, setFeedback] = useState<{ revision: number; message: string }>();
+  const message = feedback?.revision === revision ? feedback.message : '';
   const matches = useMemo(() => findEditorTextMatches(source, query), [source, query]);
   const current = matches.findIndex(match => match.start === selection.start && match.end === selection.end);
   const status = !query ? '' : matches.length ? `${current >= 0 ? `${current + 1} / ` : ''}${matches.length}${matches.length === 10_000 ? '+' : ''} 处匹配` : '无匹配';
 
   useEffect(() => { input.current?.focus(); }, [mode]);
+
+  function setMessage(message: string) {
+    // A successful patch advances the live revision before React re-renders.
+    setFeedback(message ? { revision: readRevision(), message } : undefined);
+  }
 
   function findMatch(text: string, previous: boolean) {
     if (!query) return null;

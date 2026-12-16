@@ -481,7 +481,8 @@ function App() {
           {searchMode && (activeMode === 'preview'
             ? <ReadingSearch key={view.key} documentKey={String(view.key)} source={previewSource}
               query={searchQuery} onQueryChange={setSearchQuery} onClose={closeSearch} />
-            : <EditorSearch mode={searchMode} source={source} selection={selection} query={searchQuery} onQueryChange={setSearchQuery}
+            : <EditorSearch key={view.key} mode={searchMode} source={source} selection={selection} query={searchQuery} onQueryChange={setSearchQuery}
+              revision={revision} readRevision={session.currentRevision}
             readSource={session.currentSource} onSelect={(start, end) => jump(start, end, false)}
             onPatch={patchSource}
             onReplaceAll={(value, expected) => patchSource({ start: 0, end: expected.length, expected, insert: value }, expected)}

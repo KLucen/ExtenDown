@@ -43,6 +43,36 @@ try {
   const channel = process.env.PLAYWRIGHT_CHANNEL;
   browser = await chromium.launch(channel ? { channel } : {});
 
+  await test('startup view preferences persist and the status bar counts Markdown words', async () => {
+    const page = await browser.newPage({ viewport: { width: 1240, height: 720 } });
+    try {
+      const source = '# 中文标题\n\nEnglish words, 123.5 and $R_2\\gets R_2-2R_1$.';
+      await openDocument(page, source);
+      await page.locator('.workspace[data-mode="split"]').waitFor();
+      await page.getByRole('button', { name: '收起文档目录' }).waitFor();
+      await page.getByText('字数 8', { exact: true }).waitFor();
+
+      for (const [mode, outline] of [
+        ['source', 'collapsed'],
+        ['split', 'expanded'],
+        ['preview', 'collapsed'],
+      ]) {
+        await page.getByRole('button', { name: '设置', exact: true }).click();
+        const dialog = page.getByRole('dialog', { name: '设置', exact: true });
+        await dialog.getByLabel('默认显示模式').selectOption(mode);
+        await dialog.getByLabel('默认文档目录').selectOption(outline);
+        await dialog.getByRole('button', { name: '关闭设置' }).click();
+        await page.reload();
+        await page.locator('.workspace[data-mode="' + mode + '"]').waitFor();
+        await page.getByRole('button', {
+          name: outline === 'expanded' ? '收起文档目录' : '展开文档目录',
+        }).waitFor();
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
   await test('reading scroll tracks the visible outline without moving the caret or opening collapsed branches', async () => {
     const page = await browser.newPage({ viewport: { width: 1240, height: 720 } });
     try {

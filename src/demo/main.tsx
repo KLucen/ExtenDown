@@ -11,6 +11,7 @@ import {
   type EditorCommandId, type EditorFormattingActionId, type SourcePatch,
 } from '../core/editor-commands';
 import type { DocumentSnapshot } from '../core/export';
+import { countMarkdownWords } from '../core/word-count';
 import { projectSourceOutline, type SourceOutlineSection } from '../core/source-outline';
 import { buildSectionReorderPatch, type SectionDropPlacement } from '../core/section-reorder';
 import { parseMarkdownSnapshot } from '../core/markdown-snapshot';
@@ -26,7 +27,7 @@ import { DocumentOutline } from './document-outline';
 import { LineEndingDialog } from './line-ending-dialog';
 import { ConfirmationDialog } from './confirmation-dialog';
 import { ScriptCommands, useScriptPlugins, type ScriptRunEntry } from './script-commands';
-import { Settings, useExtensions } from './settings';
+import { Settings, useExtensions, type DefaultViewMode } from './settings';
 import { CommandPalette, EditorSearch, useCommandShortcuts, useShortcuts } from './commands';
 import { WorkspacePanel } from './workspace-panel';
 import { ThemeCompanion } from './theme-companion';
@@ -34,7 +35,7 @@ import { ReadingSearch, usePreviewNavigation, useSplitScroll } from './preview-n
 import { useReadingSnapshot } from './use-reading-snapshot';
 import './style.css';
 
-type ViewMode = 'source' | 'split' | 'preview';
+type ViewMode = DefaultViewMode;
 type FormattingSelection = 'source' | 'preview' | null;
 const MODES = [
   { value: 'source', label: '源码', icon: 'm6 4-4 4 4 4m4-8 4 4-4 4' },
@@ -67,8 +68,8 @@ function App() {
   const formattingToolbar = [...new Set(scriptPlugins.records.flatMap(record =>
     record.enabled ? record.current.manifest.formattingToolbar ?? [] : []))] as EditorFormattingActionId[];
   const windowsChrome = desktop && /\bWindows\b/u.test(navigator.userAgent);
-  const [mode, setMode] = useState<ViewMode>('split');
-  const [outlineOpen, setOutlineOpen] = useState(true);
+  const [mode, setMode] = useState<ViewMode>(plugins.preferences.defaultViewMode);
+  const [outlineOpen, setOutlineOpen] = useState(plugins.preferences.outlineExpanded);
   const shortcuts = useShortcuts();
   const [formattingSelection, setFormattingSelection] = useState<FormattingSelection>(null);
   const [previewFormatRequest, setPreviewFormatRequest] = useState<{
@@ -109,11 +110,13 @@ function App() {
   const readingSnapshot = useReadingSnapshot(liveReading, activeMode === 'preview' || immediateReadingRevision === revision);
   const previewSource = readingSnapshot.source;
   const readingCurrent = readingSnapshot === liveReading;
+  const parsedSnapshot = useMemo(() => parseMarkdownSnapshot(previewSource), [previewSource]);
   const previewVisible = activeMode !== 'source';
   const trackHeadings = outlineOpen || previewVisible;
   const outline = useMemo(() => trackHeadings
-    ? projectSourceOutline(sectionsFromSnapshot(parseMarkdownSnapshot(previewSource))) : [],
-  [previewSource, trackHeadings]);
+    ? projectSourceOutline(sectionsFromSnapshot(parsedSnapshot)) : [],
+  [parsedSnapshot, trackHeadings]);
+  const wordCount = useMemo(() => countMarkdownWords(parsedSnapshot.root), [parsedSnapshot]);
   const cursor = useMemo(() => editorSelectionPosition(source, selection.start, selection.end), [source, selection]);
   const resolveImage = session.resolveImage;
   const fenceLanguages = useMemo(() => [
@@ -524,6 +527,9 @@ function App() {
           <button type="button" onClick={() => moveHistory('undo')} disabled={mixed || pending} aria-label="撤销">↶</button>
           <button type="button" onClick={() => moveHistory('redo')} disabled={mixed || pending} aria-label="重做">↷</button>
           <span>行 {cursor.line}，列 {cursor.column}</span>
+          <span title="按中文字符和英文或数字词组统计，忽略标点、空白、Markdown 标记和数学公式。代码会计入。">
+            字数 {wordCount.toLocaleString('zh-CN')}
+          </span>
           {activeMode === 'split' && <button type="button" aria-pressed={syncScroll}
             onClick={() => setSyncScroll(value => !value)}>同步滚动</button>}
         </div>

@@ -28,6 +28,44 @@ function mathNode(node: ElementContent): ElementContent | undefined {
   };
 }
 
+const LABELED_ARROWS = new Set(['→', '←', '⇒', '⇐', '↔', '↦', '⟶', '⟵', '⟹', '⟸']);
+
+function isMatrix(node: ElementContent | undefined): boolean {
+  return node?.type === 'element' &&
+    (node.tagName === 'mtable' || node.children.some(child => isMatrix(child)));
+}
+
+function isLabeledArrow(node: ElementContent): node is Element {
+  if (node.type !== 'element' || node.tagName !== 'mover') return false;
+  const [arrow, label] = node.children;
+  return arrow?.type === 'element' && arrow.tagName === 'mo' &&
+    LABELED_ARROWS.has(arrow.children.map(child => child.type === 'text' ? child.value : '').join('')) &&
+    label?.type === 'element' && label.tagName === 'mpadded';
+}
+
+function spaceLabeledMatrixArrows(node: Element): Element {
+  const children = node.children.map(child =>
+    child.type === 'element' ? spaceLabeledMatrixArrows(child) : child);
+  if (node.tagName !== 'mrow') return { ...node, children };
+
+  const spaced: ElementContent[] = [];
+  for (let index = 0; index < children.length; index++) {
+    const child = children[index];
+    if (!isLabeledArrow(child)) {
+      spaced.push(child);
+      continue;
+    }
+    if (isMatrix(children[index - 1])) {
+      spaced.push({ type: 'element', tagName: 'mspace', properties: { width: '1em' }, children: [] });
+    }
+    spaced.push(child);
+    if (isMatrix(children[index + 1])) {
+      spaced.push({ type: 'element', tagName: 'mspace', properties: { width: '1em' }, children: [] });
+    }
+  }
+  return { ...node, children: spaced };
+}
+
 export function renderMath(source: string, displayMode: boolean): Element | undefined {
   try {
     const markup = katex.renderToString(source, {
@@ -40,7 +78,7 @@ export function renderMath(source: string, displayMode: boolean): Element | unde
       (child): child is Element => child.type === 'element' && child.tagName === 'math',
     );
     const safe = math ? mathNode(math) : undefined;
-    return safe?.type === 'element' ? safe : undefined;
+    return safe?.type === 'element' ? spaceLabeledMatrixArrows(safe) : undefined;
   } catch {
     return undefined;
   }

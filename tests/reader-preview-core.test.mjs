@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildPreviewProjection, resolvePreviewFragment } from '../src/core/preview-projection.ts';
+import { renderMath } from '../src/core/plugins/math-engine.ts';
 import { extraLanguagesExtension } from '../src/core/plugins/builtin.ts';
 import { builtinRawHtmlModule } from '../src/core/plugins/raw-html.ts';
 import { PluginRegistry } from '../src/core/plugins/registry.ts';
 import { loadAdditionalLanguages } from '../src/core/plugins/reading-extensions.ts';
 import { sectionsFromSnapshot } from '../src/core/sections.ts';
+import { parseMarkdownSnapshot } from '../src/core/markdown-snapshot.ts';
+import { countMarkdownWords } from '../src/core/word-count.ts';
 import { markdownAnchorLine, offsetAtLine } from '../src/demo/workspace-links.ts';
 
 function elements(root) {
@@ -108,6 +111,40 @@ test('formula fences with attached delimiters preserve following text and CRLF p
   assert.equal(after.children.at(-1).value, 'c');
   assert.equal(elements(renderTree).filter(node => node.tagName === 'math').length, 5);
   assert.equal(elements(renderTree).filter(node => node.tagName === 'mtable').length, 1);
+});
+
+test('labeled matrix transformation arrows have clearance from adjacent matrices', () => {
+  const formula = String.raw`\begin{bmatrix}1&2&3\\2&4&7\end{bmatrix}\xrightarrow{R_2\gets R_2-2R_1}\begin{bmatrix}1&2&3\\0&0&1\end{bmatrix}`;
+  const rendered = renderMath(formula, true);
+  assert.ok(rendered);
+  const nodes = elements(rendered);
+  const arrow = nodes.find(node => node.tagName === 'mover');
+  assert.ok(arrow);
+  const row = nodes.find(node => node.tagName === 'mrow' && node.children.includes(arrow));
+  assert.ok(row);
+  const index = row.children.indexOf(arrow);
+  assert.equal(row.children[index - 1]?.tagName, 'mspace');
+  assert.equal(row.children[index - 1]?.properties.width, '1em');
+  assert.equal(row.children[index + 1]?.tagName, 'mspace');
+  assert.equal(row.children[index + 1]?.properties.width, '1em');
+
+  const simple = renderMath(String.raw`A\xrightarrow{f}B`, false);
+  const simpleNodes = elements(simple);
+  const simpleArrow = simpleNodes.find(node => node.tagName === 'mover');
+  assert.ok(simpleArrow);
+  const simpleRow = simpleNodes.find(node => node.tagName === 'mrow' && node.children.includes(simpleArrow));
+  assert.notEqual(simpleRow?.children[simpleRow.children.indexOf(simpleArrow) - 1]?.tagName, 'mspace');
+});
+
+test('word count counts Chinese characters and English number tokens without Markdown or formula syntax', () => {
+  const source = [
+    '---', 'title: hidden metadata', '---', '',
+    '# 中文标题', '',
+    'English words, 123.5 and $R_2\\gets R_2-2R_1$.', '',
+    'Inline `codeValue` and [a link](https://example.com).',
+  ].join('\n');
+  const snapshot = parseMarkdownSnapshot(source);
+  assert.equal(countMarkdownWords(snapshot.root), 13);
 });
 
 test('display math after an unindented list or quote preserves subsequent outline sections', () => {

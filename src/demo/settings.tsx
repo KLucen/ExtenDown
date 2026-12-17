@@ -29,6 +29,8 @@ const STORE_KEY = 'extendown.extensions.v1';
 const FORMATS = ['html', 'pdf', 'png', 'jpg'] as const;
 const DOCUMENT_FONT_SIZES = [80, 90, 100, 110, 120, 130, 140, 150, 160] as const;
 type DocumentFontSize = (typeof DOCUMENT_FONT_SIZES)[number];
+export type DefaultViewMode = 'source' | 'split' | 'preview';
+const DEFAULT_VIEW_MODES: Record<DefaultViewMode, string> = { source: '源码', split: '并排', preview: '预览' };
 const COMPONENTS = OFFICIAL_COMPONENTS.map(item => item.id);
 type Component = ComponentId;
 const FULL_COMPONENTS = new Set<Component>(COMPONENTS);
@@ -89,17 +91,24 @@ interface Preferences {
   theme: string;
   companionMode: ThemeCompanionMode;
   documentFontSize: DocumentFontSize;
+  defaultViewMode: DefaultViewMode;
+  outlineExpanded: boolean;
   packages: ThemePackage[];
   disabledThemes: string[];
 }
 
 const DEFAULTS: Preferences = {
   languages: true, rawHtml: false, presentation: true,
-  formats: [...FORMATS], theme: 'core.light', companionMode: 'dynamic', documentFontSize: 100, packages: [], disabledThemes: [],
+  formats: [...FORMATS], theme: 'core.light', companionMode: 'dynamic', documentFontSize: 100,
+  defaultViewMode: 'split', outlineExpanded: true, packages: [], disabledThemes: [],
 };
 
 function documentFontSize(value: unknown): DocumentFontSize {
   return DOCUMENT_FONT_SIZES.find(size => size === value) ?? DEFAULTS.documentFontSize;
+}
+
+function defaultViewMode(value: unknown): DefaultViewMode {
+  return value === 'source' || value === 'preview' ? value : DEFAULTS.defaultViewMode;
 }
 
 function readPreferences(): Preferences {
@@ -120,6 +129,8 @@ function readPreferences(): Preferences {
       theme: typeof stored.theme === 'string' ? stored.theme : DEFAULTS.theme,
       companionMode: companionMode(stored.companionMode),
       documentFontSize: documentFontSize(stored.documentFontSize),
+      defaultViewMode: defaultViewMode(stored.defaultViewMode),
+      outlineExpanded: stored.outlineExpanded !== false,
       packages,
       disabledThemes: Array.isArray(stored.disabledThemes) ? stored.disabledThemes.filter(value => typeof value === 'string') : [],
     };
@@ -707,6 +718,22 @@ export function Settings({ desktop, plugins, scripts, drafts, draftBusy = false,
         }}>
           {DOCUMENT_FONT_SIZES.map(size => <option key={size} value={size}>{size}%</option>)}
         </select></label>
+      </section>
+      <section className="settings-section">
+        <h3>启动时显示</h3>
+        <label className="setting-field">默认显示模式<select value={plugins.preferences.defaultViewMode} onChange={event => {
+          const mode = defaultViewMode(event.target.value);
+          plugins.update(state => ({ ...state, defaultViewMode: mode }));
+        }}>
+          {Object.entries(DEFAULT_VIEW_MODES).map(([value, label]) =>
+            <option key={value} value={value}>{label}</option>)}
+        </select></label>
+        <label className="setting-field">默认文档目录<select value={plugins.preferences.outlineExpanded ? 'expanded' : 'collapsed'}
+          onChange={event => plugins.update(state => ({ ...state, outlineExpanded: event.target.value === 'expanded' }))}>
+          <option value="expanded">展开</option>
+          <option value="collapsed">收起</option>
+        </select></label>
+        <p>设置将在新窗口启动时生效，不会改变当前窗口的显示状态。</p>
       </section>
       <section className="settings-section">
         <h3>默认应用</h3>

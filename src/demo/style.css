@@ -75,6 +75,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .status-actions { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
 .status-actions:last-child { margin-inline-start: auto; }
 .statusbar button { border-radius: 4px; font-size: 14px; padding: 0 5px; }
+.statusbar .status-line-ending { min-height: 24px; font: inherit; color: inherit; }
 .status-view-modes { display: flex; align-items: center; gap: 3px; }
 .status-view-modes button { display: grid; place-items: center; width: 26px; height: 24px; padding: 0; }
 .status-view-modes button[aria-pressed="true"] {

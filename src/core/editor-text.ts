@@ -1,7 +1,7 @@
 import { countGraphemes } from './reader-navigation.ts';
-import type { MarkdownLineEnding } from './markdown-source.ts';
+import type { UniformMarkdownLineEnding } from './markdown-source.ts';
 
-export type EditableMarkdownLineEnding = Exclude<MarkdownLineEnding, 'mixed'>;
+export type EditableMarkdownLineEnding = 'none' | UniformMarkdownLineEnding;
 
 export interface EditorSelectionPosition {
   readonly line: number;
@@ -28,6 +28,17 @@ export function editorToMarkdownText(
   if (preferredLineEnding === 'crlf') return normalized.replace(/\n/g, '\r\n');
   if (preferredLineEnding === 'cr') return normalized.replace(/\n/g, '\r');
   return normalized;
+}
+
+/** Keep unchanged source byte-for-byte unless the user has selected a format. */
+export function editorToSavedMarkdownText(
+  current: string,
+  original: string,
+  preferred: UniformMarkdownLineEnding,
+  override?: UniformMarkdownLineEnding | null,
+): string {
+  if (!override && current === markdownToEditorText(original)) return original;
+  return editorToMarkdownText(current, override ?? preferred);
 }
 
 export function editorSelectionPosition(

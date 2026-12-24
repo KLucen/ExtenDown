@@ -89,7 +89,7 @@ function App() {
   const [scriptCommand, setScriptCommand] = useState<string | null>(null);
   const [scriptHistory, setScriptHistory] = useState<ScriptRunEntry[]>([]);
   const [exportSnapshot, setExportSnapshot] = useState<DocumentSnapshot | null>(null);
-  const [convertLineEndings, setConvertLineEndings] = useState(false);
+  const [lineEndingOpen, setLineEndingOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [searchMode, setSearchMode] = useState<'find' | 'replace' | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -101,6 +101,11 @@ function App() {
     setPreviewFormatRequest(undefined);
   }, [view.key]);
   const mixed = view.format.lineEnding === 'mixed';
+  const saveLineEnding = view.lineEndingOverride ?? view.preferredLineEnding;
+  const originalLineEndingLabel = mixed ? '混合' : view.format.lineEnding === 'none' ? '无换行' : view.format.lineEnding.toUpperCase();
+  const saveLineEndingLabel = saveLineEnding.toUpperCase();
+  const lineEndingLabel = mixed || (view.lineEndingOverride !== null && view.lineEndingOverride !== view.format.lineEnding)
+    ? `${originalLineEndingLabel} → ${saveLineEndingLabel}` : originalLineEndingLabel;
   const focused = presentation && plugins.focusAvailable;
   const roleMode = plugins.preferences.companionMode;
   const showRole = Boolean(plugins.mascot && plugins.mascotUrl && roleMode !== 'off' && !focused);
@@ -179,11 +184,14 @@ function App() {
     });
   }
 
-  function moveHistory(direction: 'undo' | 'redo') {
-    if (!session.canLeaveInput() || mixed) return;
+  const moveHistory = useCallback((direction: 'undo' | 'redo') => {
+    const live = previewAuthority.current;
+    if (!live.writable || !live.session.canLeaveInput()) return;
     const editor = sourcePane.current && EditorView.findFromDOM(sourcePane.current);
-    if (editor) (direction === 'undo' ? undo : redo)(editor);
-  }
+    if (editor && (direction === 'undo' ? undo : redo)(editor)) {
+      setImmediateReadingRevision(live.session.currentRevision());
+    }
+  }, []);
 
   function exportDocument() {
     if (!session.canLeaveInput()) return;
@@ -222,7 +230,7 @@ function App() {
     action();
   }
 
-  const writable = !mixed && !pending;
+  const writable = !pending;
 
   function patchSource(patch: SourcePatch, expectedSource: string) {
     const applied = writable && session.canLeaveInput() && (surface.current?.applyPatch(patch, expectedSource) ?? false);
@@ -345,7 +353,7 @@ function App() {
   }
   const shortcut = (id: EditorCommandId) => shortcutLabel(EDITOR_COMMANDS[id], shortcuts.overrides, shortcuts.mac);
   useCommandShortcuts({
-    commands, shortcuts, blocked: Boolean(settings || exportSnapshot || paletteOpen || scriptCommand !== null || convertLineEndings || confirmClose),
+    commands, shortcuts, blocked: Boolean(settings || exportSnapshot || paletteOpen || scriptCommand !== null || lineEndingOpen || confirmClose),
     canRun: (event, command) => {
       if (document.querySelector('dialog[open]')) return false;
       const target = event.target instanceof Element ? event.target : null;
@@ -381,6 +389,7 @@ function App() {
       shortcuts: shortcuts.overrides,
       formatRequest: previewFormatRequest,
       onFormatSelectionChange: updatePreviewFormattingSelection,
+      onHistory: moveHistory,
       onEdit: request => {
         const live = previewAuthority.current;
         if (!live.writable || !previewRangeCurrent(request)) return null;
@@ -403,7 +412,7 @@ function App() {
         else previewActivity.current.delete(kind);
       },
     };
-  }, [readingSnapshot, writable, focused, shortcuts.overrides, previewFormatRequest, updatePreviewFormattingSelection]);
+  }, [readingSnapshot, writable, focused, shortcuts.overrides, previewFormatRequest, updatePreviewFormattingSelection, moveHistory]);
   return (
     <div className="app" style={plugins.style} data-dark={plugins.dark}
       data-formatting-toolbar={formattingToolbar.length > 0 || undefined}>
@@ -424,7 +433,7 @@ function App() {
               <button type="button" onClick={() => fileAction(() => runCommand('file.new'))} disabled={pending}>新建文档 <kbd>{shortcut('file.new')}</kbd></button>
               {desktop && <button type="button" onClick={() => fileAction(session.newWindow)} disabled={pending}>新建窗口</button>}
               <button type="button" onClick={() => fileAction(() => runCommand('file.open'))} disabled={pending}>打开文件 <kbd>{shortcut('file.open')}</kbd></button>
-              <button type="button" onClick={() => fileAction(() => runCommand('file.save'))} disabled={pending || mixed}>保存 <kbd>{shortcut('file.save')}</kbd></button>
+              <button type="button" onClick={() => fileAction(() => runCommand('file.save'))} disabled={pending}>保存 <kbd>{shortcut('file.save')}</kbd></button>
               <button type="button" onClick={() => fileAction(() => runCommand('file.save-as'))} disabled={pending}>另存为 <kbd>{shortcut('file.save-as')}</kbd></button>
               {desktop && view.path && <button type="button" onClick={() => fileAction(session.reload)} disabled={pending}>从磁盘重新载入</button>}
               {session.recent.length > 0 && <div className="menu-group">
@@ -466,10 +475,7 @@ function App() {
           onJumpToPosition={offset => jump(offset)} />}
         <section className="document" data-theme-companion={showRole || undefined}>
           {(session.notice || session.error || mixed) && <div className="document-bar">
-            {mixed && <>
-              <span className="dirty">混合换行 · 只读</span>
-              <button type="button" disabled={pending} onClick={() => setConvertLineEndings(true)}>转换并编辑</button>
-            </>}
+            {mixed && <span>检测到混合换行 · {view.lineEndingOverride === null ? '编辑后' : ''}{desktop ? '保存' : '下载'}时统一为 {saveLineEndingLabel}</span>}
             {session.notice && <span className="notice" role="status">{session.notice}</span>}
             {session.error && <span className="error" role="alert">{session.error}</span>}
             {session.conflict && <>
@@ -494,7 +500,7 @@ function App() {
             <section className="pane source-pane" aria-label="源码编辑" hidden={activeMode === 'preview'} ref={sourcePane}
               onFocus={() => updateSourceFormattingSelection()}>
               <SourceSurface ref={surface} documentKey={String(view.key)} documentName={view.name}
-                value={source} readOnly={mixed || pending} softWrap onChange={(value, next) => {
+                value={source} readOnly={pending} softWrap onChange={(value, next) => {
                   if (activeMode === 'source' || (activeMode === 'split' && sourcePane.current?.contains(document.activeElement))) followCursor();
                   session.edit(value, next);
                   updateSourceFormattingSelection(next);
@@ -517,15 +523,15 @@ function App() {
             </section>}
             {showRole && plugins.mascot && plugins.mascotUrl && <div className="theme-companion-rail" aria-hidden="true">
               <ThemeCompanion atlasUrl={plugins.mascotUrl} mascot={plugins.mascot} mode={roleMode}
-                paused={Boolean(settings || exportSnapshot || paletteOpen || scriptCommand !== null || convertLineEndings || confirmClose)} />
+                paused={Boolean(settings || exportSnapshot || paletteOpen || scriptCommand !== null || lineEndingOpen || confirmClose)} />
             </div>}
           </div>
         </section>
       </main>
       <footer className="statusbar">
         <div className="status-actions">
-          <button type="button" onClick={() => moveHistory('undo')} disabled={mixed || pending} aria-label="撤销">↶</button>
-          <button type="button" onClick={() => moveHistory('redo')} disabled={mixed || pending} aria-label="重做">↷</button>
+          <button type="button" onClick={() => moveHistory('undo')} disabled={pending} aria-label="撤销">↶</button>
+          <button type="button" onClick={() => moveHistory('redo')} disabled={pending} aria-label="重做">↷</button>
           <span>行 {cursor.line}，列 {cursor.column}</span>
           <span title="按中文字符和英文或数字词组统计，忽略标点、空白、Markdown 标记和数学公式。代码会计入。">
             字数 {wordCount.toLocaleString('zh-CN')}
@@ -551,7 +557,12 @@ function App() {
               </svg>
             </button>)}
           </div>
-          <span>UTF-8{view.format.bomByteLength === 3 ? ' BOM' : ''} · {view.format.lineEnding === 'none' ? '单行' : view.format.lineEnding.toUpperCase()}</span>
+          <span>UTF-8{view.format.bomByteLength === 3 ? ' BOM' : ''}</span>
+          <button type="button" className="status-line-ending" disabled={pending} aria-haspopup="dialog" aria-label="换行格式"
+            aria-description={`检测到${originalLineEndingLabel}，保存格式${view.lineEndingOverride ? '手动选择' : '自动选择'}为 ${saveLineEndingLabel}`}
+            title="查看并设置保存换行格式" onClick={() => {
+              if (session.canLeaveInput()) setLineEndingOpen(true);
+            }}>{lineEndingLabel}</button>
         </div>
       </footer>
       <input ref={fileInput} type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" hidden onChange={event => {
@@ -571,19 +582,14 @@ function App() {
         history={scriptHistory} onRunEntry={entry => setScriptHistory(previous => [entry, ...previous.slice(0, 19)])}
         readDocument={() => pending || !session.canLeaveInput() ? null : {
           key: view.key, revision: session.currentRevision(), source: session.currentSource(), format: view.format,
+          preferredLineEnding: saveLineEnding,
         }}
-        replaceText={value => !pending && !mixed && (surface.current?.replaceText(value) ?? false)} />}
+        replaceText={value => !pending && (surface.current?.replaceText(value) ?? false)} />}
       {exportSnapshot && <ExportDialog snapshot={exportSnapshot} formats={plugins.formats} onClose={() => setExportSnapshot(null)}
         onSaved={result => session.setNotice('已导出 ' + result)} />}
-      {convertLineEndings && <LineEndingDialog desktop={desktop} onClose={() => setConvertLineEndings(false)}
-        onConvert={lineEnding => {
-          void session.normalizeLineEndings(lineEnding).then(converted => {
-            if (converted) requestAnimationFrame(() => {
-              if (activeMode === 'preview') readingPane.current?.focus();
-              else surface.current?.focus();
-            });
-          });
-        }} />}
+      {lineEndingOpen && <LineEndingDialog desktop={desktop} original={view.format.lineEnding} preferred={view.preferredLineEnding}
+        override={view.lineEndingOverride} onClose={() => setLineEndingOpen(false)}
+        onApply={lineEnding => { void session.setLineEndingOverride(lineEnding); }} />}
       {session.documentConfirmation}
       {confirmClose && <ConfirmationDialog title="关闭窗口" busy={pending} error={session.closeError}
         description="保留草稿后，可从「设置 → 草稿」继续编辑。「丢弃」会删除本次未保存的修改和对应的恢复草稿。"

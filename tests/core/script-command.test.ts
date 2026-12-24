@@ -46,10 +46,17 @@ test('the host rejects unauthorized or invalid Markdown candidates and caps save
   for (const source of ['\uFEFFtitle', 'title\r\n', 'title\0', '\ud800', '\n'.repeat(1024 * 1024)]) {
     assert.throws(() => scriptCommandResult({ source }, transform, document));
   }
-  assert.throws(() => scriptCommandResult({ source: 'title' }, transform, {
-    ...document, format: { ...document.format, lineEnding: 'mixed' },
-  }));
   assert.throws(() => scriptCommandResult({ html: '<b>no</b>' }, transform, document));
+});
+
+test('plugin edits may be reviewed for mixed files and respect the effective saved size', () => {
+  const transform = installed(['document.read', 'document.transform']);
+  const mixed: ScriptDocument = { ...document, preferredLineEnding: 'crlf',
+    format: { ...document.format, lineEnding: 'mixed' } };
+  assert.equal(scriptCommandResult({ source: 'title\nparagraph' }, transform, mixed).source, 'title\nparagraph');
+  const candidate = { source: '\n'.repeat(1024 * 1024) };
+  assert.throws(() => scriptCommandResult(candidate, transform, mixed), /2 MiB/u);
+  assert.equal(scriptCommandResult(candidate, transform, { ...mixed, preferredLineEnding: 'lf' }).source, candidate.source);
 });
 
 test('review is invalidated by document replacement, an intervening edit or a file format change', () => {
@@ -57,4 +64,5 @@ test('review is invalidated by document replacement, an intervening edit or a fi
   assert.equal(sameScriptDocument({ ...document, key: 2 }, document), false);
   assert.equal(sameScriptDocument({ ...document, revision: 3 }, document), false);
   assert.equal(sameScriptDocument({ ...document, format: { ...document.format } }, document), false);
+  assert.equal(sameScriptDocument({ ...document, preferredLineEnding: 'lf' }, document), false);
 });

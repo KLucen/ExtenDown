@@ -3,9 +3,9 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RefObject } from 'react';
-import { editorToMarkdownText, markdownToEditorText } from '../core/editor-text';
-import { decodeMarkdownBytes, encodeMarkdownBytes } from '../core/markdown-source';
-import type { MarkdownSourceFormat } from '../core/markdown-source';
+import { editorToSavedMarkdownText, markdownToEditorText } from '../core/editor-text';
+import { decodeMarkdownBytes, detectPreferredMarkdownLineEnding, encodeMarkdownBytes, inspectMarkdownSourceFormat } from '../core/markdown-source';
+import type { MarkdownSourceFormat, UniformMarkdownLineEnding } from '../core/markdown-source';
 import type { SourceSelection, SourceSurfaceHandle } from '../renderer/source-surface';
 import { useConfirmation } from './confirmation-dialog';
 import { markdownAnchorLine } from './workspace-links';
@@ -16,6 +16,8 @@ interface NativeDocument {
   path: string | null;
   source: string;
   format: MarkdownSourceFormat;
+  preferredLineEnding: UniformMarkdownLineEnding;
+  lineEndingOverride: UniformMarkdownLineEnding | null;
   revision: number;
   recovered?: boolean;
   formatChanged?: boolean;
@@ -37,7 +39,6 @@ export interface WorkspaceLocation { documentId: string; line: number; searchPre
 interface WorkspaceDocumentLink { workspaceId: string; relative: string; source: string | null }
 interface WorkspaceRename { relative: string; draftUpdateFailed: boolean }
 export type WorkspaceDiskStatus = 'unchanged' | 'changed' | 'missing';
-export type UniformLineEnding = 'lf' | 'crlf';
 type CloseChoice = 'keep' | 'discard';
 
 const EXAMPLE = [
@@ -55,9 +56,7 @@ const ERRORS: Record<string, string> = {
   'invalid-source': '文档中含有无法读取的空字符。',
   'file-too-large': '文件超过 2 MiB 上限。编辑后可保留草稿，缩短正文或改用 LF 后再保存。',
   'draft-too-large': '恢复草稿超过 2 MiB。请缩短正文后再保留草稿。',
-  'mixed-line-endings-read-only': '混合换行文档为只读。',
-  'invalid-line-ending': '请选择 LF 或 CRLF 换行格式。',
-  'line-endings-not-mixed': '当前文档已使用统一的换行格式。',
+  'invalid-line-ending': '请选择自动、LF、CRLF 或 CR 换行格式。',
   'save-failed': '无法写入文件，请检查目标是否可写。',
   'save-backup-retained': '替换文件失败。原文件已保留在同一文件夹的 .extendown-save-backup-* 目录中。',
   'draft-already-open': '这份草稿已在一个窗口中打开。请先关闭该窗口。',
@@ -94,16 +93,16 @@ function openErrorMessage({ name, reason }: DocumentOpenError) {
   return `无法打开“${name}”。${errorMessage(reason, '读取文档失败。')}`;
 }
 
-function localDocument(name: string, source: string, key: number): DocumentView {
+function localDocument(name: string, source: string): NativeDocument {
   return {
-    key, name, path: null, source, initialSource: source, revision: 0,
-    format: { bomByteLength: 0, lineEnding: 'lf', hasTrailingLineEnding: source.endsWith('\n') },
+    documentId: '', name, path: null, source, revision: 0,
+    format: inspectMarkdownSourceFormat(source, 0),
+    preferredLineEnding: detectPreferredMarkdownLineEnding(source), lineEndingOverride: null,
   };
 }
 
 export function downloadMarkdown(view: DocumentView, current: string): void {
-  const content = view.format.lineEnding === 'mixed' || current === view.initialSource
-    ? view.source : editorToMarkdownText(current, view.format.lineEnding);
+  const content = editorToSavedMarkdownText(current, view.source, view.preferredLineEnding, view.lineEndingOverride);
   const bytes = Uint8Array.from(encodeMarkdownBytes(content, view.format.bomByteLength));
   const url = URL.createObjectURL(new Blob([bytes], { type: 'text/markdown;charset=utf-8' }));
   const link = document.createElement('a');
@@ -118,7 +117,10 @@ export function downloadMarkdown(view: DocumentView, current: string): void {
 export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
   previewInputActive?: () => boolean, finishPreviewInput?: () => Promise<boolean>) {
   const desktop = isTauri();
-  const [view, setView] = useState(() => localDocument(desktop ? '未命名.md' : '示例.md', desktop ? '' : EXAMPLE, 0));
+  const [view, setView] = useState<DocumentView>(() => {
+    const document = localDocument(desktop ? '未命名.md' : '示例.md', desktop ? '' : EXAMPLE);
+    return { ...document, key: 0, initialSource: document.source };
+  });
   const [source, setSource] = useState(view.initialSource);
   const [selection, setSelection] = useState(START_SELECTION);
   const [draftDirty, setDraftDirty] = useState(false);
@@ -146,7 +148,7 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
   previewInput.current = previewInputActive;
   const finishPreview = useRef(finishPreviewInput);
   finishPreview.current = finishPreviewInput;
-  const dirty = draftDirty || source !== view.initialSource;
+  const dirty = draftDirty || Boolean(view.formatChanged) || source !== view.initialSource;
   protection.current = { dirty, saving: pending };
 
   async function keepDraft(requireCurrent = false) {
@@ -197,7 +199,7 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
     editVersion.current += 1;
     setView({ ...opened, key: keyCounter.current, initialSource });
     setSource(normalized);
-    setDraftDirty(Boolean(opened.recovered || opened.formatChanged));
+    setDraftDirty(Boolean(opened.recovered));
     setSelection(START_SELECTION);
     setConflict(false);
     lastDiskStatus.current = 'unchanged';
@@ -367,24 +369,26 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
       if (!/\.(?:md|markdown|txt)$/iu.test(file.name)) throw new Error(ERRORS['unsupported-file-type']);
       if (file.size > 2 * 1024 * 1024) throw new Error('浏览器入口最多打开 2 MiB 的文档。');
       const opened = decodeMarkdownBytes(new Uint8Array(await file.arrayBuffer()));
-      return { documentId: '', name: file.name, path: null, source: opened.content, format: opened.format, revision: 0 };
+      return {
+        documentId: '', name: file.name, path: null, source: opened.content, format: opened.format, revision: 0,
+        preferredLineEnding: detectPreferredMarkdownLineEnding(opened.content), lineEndingOverride: null,
+      };
     });
   }
 
-  function normalizeLineEndings(lineEnding: UniformLineEnding) {
+  function setLineEndingOverride(lineEnding: UniformMarkdownLineEnding | null) {
+    if (view.lineEndingOverride === lineEnding) return;
     return perform(async () => {
-      if (view.format.lineEnding !== 'mixed') return;
-      const converted = desktop
-        ? await invoke<NativeDocument>('normalize_markdown_line_endings', {
+      const choice = desktop
+        ? await invoke<Pick<NativeDocument, 'revision' | 'formatChanged' | 'lineEndingOverride'>>('set_markdown_line_ending', {
           documentId: view.documentId, revision: view.revision, lineEnding,
         })
-        : { source: editorToMarkdownText(view.source, lineEnding), format: { ...view.format, lineEnding } };
-      editVersion.current += 1;
-      setView(previous => ({ ...previous, ...converted }));
-      setDraftDirty(true);
-      setNotice(`已统一为 ${lineEnding.toUpperCase()}，${desktop ? '保存后写入文件。' : '现在可以编辑或下载副本。'}`);
-      return true;
-    }, '无法统一换行格式。');
+        : { lineEndingOverride: lineEnding, formatChanged: lineEnding !== null && view.format.lineEnding !== 'none' &&
+          lineEnding !== view.format.lineEnding, revision: view.revision };
+      const { revision, formatChanged, lineEndingOverride } = choice;
+      setView(previous => ({ ...previous, revision, formatChanged, lineEndingOverride }));
+      setNotice(lineEnding ? `${desktop ? '保存' : '下载'}时使用 ${lineEnding.toUpperCase()} 换行。` : '已恢复自动选择换行格式。');
+    }, '无法更改保存换行格式。');
   }
 
   async function save(asCopy = false) {
@@ -485,7 +489,7 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
 
   return {
     desktop, view, source, selection, setSelection, dirty, pending, notice, setNotice, error, setError, conflict, recent, drafts,
-    canLeaveInput, edit, openBrowserFile, normalizeLineEndings, save, perform,
+    canLeaveInput, edit, openBrowserFile, setLineEndingOverride, save, perform,
     confirmClose, closeError, documentConfirmation,
     closeWindow,
     cancelClose: () => {
@@ -496,9 +500,7 @@ export function useDocument(surface: RefObject<SourceSurfaceHandle | null>,
     openWorkspaceFile, renameWorkspaceEntry, workspaceLocation, noteWorkspaceDiskStatus,
     openPreviewLink, setWorkspaceImageScope,
     open: () => replace(() => invoke('open_markdown')),
-    newDocument: () => replace(() => desktop ? invoke('new_markdown') : Promise.resolve({
-      documentId: '', name: '未命名.md', path: null, source: '', format: localDocument('', '', 0).format, revision: 0,
-    })),
+    newDocument: () => replace(() => desktop ? invoke('new_markdown') : Promise.resolve(localDocument('未命名.md', ''))),
     newWindow: () => perform(() => invoke('new_document_window'), '无法新建窗口。'),
     reload: () => perform(async () => {
       if (dirty && !await confirm({

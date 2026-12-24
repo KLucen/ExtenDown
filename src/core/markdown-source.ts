@@ -1,4 +1,5 @@
-export type MarkdownLineEnding = 'none' | 'lf' | 'crlf' | 'cr' | 'mixed';
+export type UniformMarkdownLineEnding = 'lf' | 'crlf' | 'cr';
+export type MarkdownLineEnding = 'none' | UniformMarkdownLineEnding | 'mixed';
 
 export interface MarkdownSourceFormat {
   readonly bomByteLength: 0 | 3;
@@ -36,23 +37,38 @@ function assertValidUnicodeScalarText(content: string): void {
   }
 }
 
+function countLineEndings(content: string): ReadonlyMap<UniformMarkdownLineEnding, number> {
+  const endings = new Map<UniformMarkdownLineEnding, number>();
+  for (const match of content.matchAll(/\r\n|\r|\n/g)) {
+    const type = match[0] === '\r\n' ? 'crlf' : match[0] === '\r' ? 'cr' : 'lf';
+    endings.set(type, (endings.get(type) ?? 0) + 1);
+  }
+  return endings;
+}
+
+/** Choose the most frequent newline. Counts tied for first favor the first occurrence. */
+export function detectPreferredMarkdownLineEnding(content: string): UniformMarkdownLineEnding {
+  let preferred: UniformMarkdownLineEnding = 'lf';
+  let highest = 0;
+  for (const [type, count] of countLineEndings(content)) {
+    if (count > highest) {
+      preferred = type;
+      highest = count;
+    }
+  }
+  return preferred;
+}
+
 export function inspectMarkdownSourceFormat(
   content: string,
   bomByteLength: number,
 ): MarkdownSourceFormat {
   validBomByteLength(bomByteLength);
-  const endings = new Set<'lf' | 'crlf' | 'cr'>();
-  for (const match of content.matchAll(/\r\n|\r|\n/g)) {
-    endings.add(match[0] === '\r\n' ? 'crlf' : match[0] === '\r' ? 'cr' : 'lf');
-  }
+  const endings = countLineEndings(content);
 
   return {
     bomByteLength,
-    lineEnding: endings.size === 0
-      ? 'none'
-      : endings.size > 1
-        ? 'mixed'
-        : [...endings][0],
+    lineEnding: endings.size > 1 ? 'mixed' : endings.keys().next().value ?? 'none',
     hasTrailingLineEnding: /(?:\r\n|\r|\n)$/.test(content),
   };
 }

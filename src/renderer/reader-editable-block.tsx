@@ -49,7 +49,7 @@ export function readerCaretOffset(element: HTMLElement, node: Node, offset: numb
   return prefix.toString().length;
 }
 
-function caretRange(element: HTMLElement, offset: number): Range | null {
+export function readerCaretRange(element: HTMLElement, offset: number): Range | null {
   const walker = element.ownerDocument.createTreeWalker(element, NodeFilter.SHOW_TEXT);
   const range = element.ownerDocument.createRange();
   let remaining = offset;
@@ -180,7 +180,7 @@ export function ReaderEditableBlock({
     if (onStart && element) {
       if (document.activeElement !== element) element.focus({ preventScroll: true });
       const selection = window.getSelection();
-      const range = initialCaret === undefined ? caret.current : caretRange(element, initialCaret);
+      const range = initialCaret === undefined ? caret.current : readerCaretRange(element, initialCaret);
       if (range && element.contains(range.startContainer) && element.contains(range.endContainer)) {
         selection?.removeAllRanges();
         selection?.addRange(range);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildSourceCommandPatch, type EditorSelection } from '../../src/core/editor-commands.ts';
 import { parseMarkdownSnapshot } from '../../src/core/markdown-snapshot.ts';
+import { buildPreviewTextPatch } from '../../src/core/preview-edit.ts';
 import { buildMappedPreviewFormatPatch, buildPreviewReplacementPatch, mapPreviewTextSelection } from '../../src/core/preview-selection.ts';
 
 const selection = (start: number, end: number): EditorSelection => ({ start, end, direction: 'backward' });
@@ -159,6 +160,45 @@ test('formats a mixed styled range and toggles full nested styles without deleti
   assert.equal(bold?.insert, '_世界_');
   const italic = buildMappedPreviewFormatPatch(parseMarkdownSnapshot('**世界**'), 0, '世界', selection(0, 2), 'format.italic');
   assert.equal(italic?.insert, '*世界*');
+});
+
+test('formats committed preview text using BOM-aware offsets and whole graphemes', () => {
+  const source = '\uFEFF# 章节\r\n\r\n旧文本\r\n';
+  const blockStart = source.indexOf('旧文本') - 1;
+  const text = '新增 e\u0301 👨‍💻';
+  const span = selection(3, 5);
+  assert.equal(buildMappedPreviewFormatPatch(parseMarkdownSnapshot(source), blockStart, text, span, 'format.bold'), undefined);
+
+  const typed = buildPreviewTextPatch(source, blockStart, '旧文本', text, false);
+  assert.ok(typed);
+  const edited = source.slice(0, typed.from) + typed.insert + source.slice(typed.to);
+  const snapshot = parseMarkdownSnapshot(edited);
+  const patch = buildMappedPreviewFormatPatch(snapshot, blockStart, text, span, 'format.bold');
+  assert.ok(patch?.selection);
+  assert.equal(patch.expected, 'e\u0301');
+  const formatted = edited.slice(0, patch.start) + patch.insert + edited.slice(patch.end);
+  assert.equal(formatted, '\uFEFF# 章节\r\n\r\n新增 **e\u0301** 👨‍💻\r\n');
+  assert.equal(selectedSource(formatted, patch.selection), 'e\u0301');
+  assert.equal(patch.selection.direction, 'backward');
+  assert.equal(buildMappedPreviewFormatPatch(snapshot, blockStart, text, selection(3, 4), 'format.bold'), undefined);
+  assert.equal(buildMappedPreviewFormatPatch(snapshot, blockStart, text, selection(6, 9), 'format.bold'), undefined);
+});
+
+test('toggles underline and highlight markup on a complete preview selection', () => {
+  const source = '可选择的文字';
+  const span = selection(0, source.length);
+  const snapshot = parseMarkdownSnapshot(source);
+  for (const [command, formatted] of [
+    ['format.underline', `<u>${source}</u>`],
+    ['format.highlight', `==${source}==`],
+  ] as const) {
+    const patch = buildMappedPreviewFormatPatch(snapshot, 0, source, span, command);
+    assert.equal(patch?.expected, source);
+    assert.equal(patch.insert, formatted);
+    const toggled = buildMappedPreviewFormatPatch(parseMarkdownSnapshot(formatted), 0, source, span, command);
+    assert.equal(toggled?.expected, formatted);
+    assert.equal(toggled.insert, source);
+  }
 });
 
 test('uses Markdown highlight syntax and maps literal inline code without exposing entities', () => {

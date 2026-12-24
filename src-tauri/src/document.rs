@@ -21,6 +21,12 @@ pub enum LineEnding {
     Mixed,
 }
 
+impl LineEnding {
+    pub fn is_uniform(self) -> bool {
+        matches!(self, Self::Lf | Self::Crlf | Self::Cr)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarkdownFormat {
@@ -37,6 +43,8 @@ pub struct OpenedDocument {
     pub path: Option<PathBuf>,
     pub source: String,
     pub format: MarkdownFormat,
+    pub preferred_line_ending: LineEnding,
+    pub line_ending_override: Option<LineEnding>,
     pub revision: u64,
     pub format_changed: bool,
     pub recovered: bool,
@@ -46,7 +54,6 @@ pub struct OpenedDocument {
 pub struct DocumentSession {
     pub document: OpenedDocument,
     pub baseline: [u8; 32],
-    pub preferred_line_ending: LineEnding,
     // The native session outlives a WebView reload. Keep the last successful
     // autosave separate from the saved document and its disk fingerprint.
     pub draft_source: Option<String>,
@@ -60,80 +67,78 @@ impl DocumentSession {
                 name: "未命名.md".into(),
                 path: None,
                 source: String::new(),
-                format: detect_format("", false),
+                format: detect_format("", false).0,
+                preferred_line_ending: LineEnding::Lf,
+                line_ending_override: None,
                 revision: 0,
                 format_changed: false,
                 recovered: false,
                 base_source: None,
             },
             baseline: digest(&[]),
-            preferred_line_ending: LineEnding::Lf,
             draft_source: None,
         }
     }
 
     pub fn open(path: PathBuf) -> CommandResult<Self> {
         let bytes = bounded_read(&path, MAX_DOCUMENT_BYTES)?;
-        let (source, format) = decode(&bytes)?;
+        let (source, format, preferred) = decode(&bytes)?;
         let mut session = Self::blank();
         session.document.name = filename(&path);
         session.document.path = Some(path);
         session.document.source = source;
         session.document.format = format;
+        session.document.preferred_line_ending = preferred;
         session.baseline = digest(&bytes);
-        if format.line_ending != LineEnding::None {
-            session.preferred_line_ending = format.line_ending;
-        }
         Ok(session)
     }
 
     pub fn snapshot(&self) -> CommandResult<OpenedDocument> {
         let mut document = self.document.clone();
         if let Some(draft) = &self.draft_source {
-            let (source, format) = serialize_draft(
-                draft,
-                MarkdownFormat {
-                    line_ending: self.preferred_line_ending,
-                    ..document.format
-                },
-            )?;
+            let source = self.recovery_source(draft)?;
             if !document.recovered && document.path.is_some() {
                 document.base_source = Some(document.source);
             }
             document.source = source;
-            document.format = format;
             document.recovered = true;
         }
         Ok(document)
     }
 
-    pub fn normalize_line_endings(
+    pub fn recovery_source(&self, source: &str) -> CommandResult<String> {
+        // For mixed files the draft has no on-disk line ending sequence. Keep
+        // the LF buffer separate from the original format until a real save.
+        let line_ending = if self.document.format.line_ending == LineEnding::Mixed {
+            LineEnding::Lf
+        } else {
+            self.document.preferred_line_ending
+        };
+        convert_line_endings(source, line_ending)
+    }
+
+    pub fn set_line_ending(
         &mut self,
-        line_ending: LineEnding,
+        line_ending: Option<LineEnding>,
         revision: u64,
     ) -> CommandResult<OpenedDocument> {
         if revision != self.document.revision {
             return Err("revision-conflict");
         }
-        if !matches!(line_ending, LineEnding::Lf | LineEnding::Crlf) {
+        if line_ending.is_some_and(|ending| !ending.is_uniform()) {
             return Err("invalid-line-ending");
         }
-        if self.document.format.line_ending != LineEnding::Mixed {
-            return Err("line-endings-not-mixed");
+        let line_ending = line_ending.filter(|&ending| {
+            self.document.format.line_ending == LineEnding::Mixed
+                || self.document.preferred_line_ending != ending
+        });
+        if self.document.line_ending_override != line_ending {
+            self.document.line_ending_override = line_ending;
+            self.document.format_changed =
+                line_ending.is_some() && self.document.format.line_ending != LineEnding::None;
+            self.document.revision += 1;
         }
-        let (source, format) = serialize_draft(
-            &self.document.source,
-            MarkdownFormat {
-                line_ending,
-                ..self.document.format
-            },
-        )?;
-        self.document.source = source;
-        self.document.format = format;
-        self.preferred_line_ending = line_ending;
-        self.document.revision += 1;
-        self.document.format_changed = true;
-        Ok(self.document.clone())
+        self.snapshot()
     }
 
     pub fn save(
@@ -146,20 +151,26 @@ impl DocumentSession {
             return Err("revision-conflict");
         }
         let current_target = self.document.path.as_ref() == Some(&path);
-        let bytes = if self.document.format.line_ending == LineEnding::Mixed {
-            if source == editor_source(&self.document.source) {
-                encode_verbatim(
-                    &self.document.source,
-                    self.document.format.bom_byte_length > 0,
-                )?
-            } else {
-                return Err("mixed-line-endings-read-only");
-            }
+        let save_ending = self
+            .document
+            .line_ending_override
+            .unwrap_or(self.document.preferred_line_ending);
+        let base_source = self.document.base_source.as_deref().or_else(|| {
+            (!self.document.recovered && self.document.path.is_some())
+                .then_some(self.document.source.as_str())
+        });
+        let unchanged_mixed = base_source.filter(|text| {
+            self.document.format.line_ending == LineEnding::Mixed
+                && self.document.line_ending_override.is_none()
+                && (source == *text || source == editor_source(text))
+        });
+        let bytes = if let Some(text) = unchanged_mixed {
+            encode_verbatim(text, self.document.format.bom_byte_length == 3)?
         } else {
             encode(
                 source,
                 MarkdownFormat {
-                    line_ending: self.preferred_line_ending,
+                    line_ending: save_ending,
                     ..self.document.format
                 },
             )?
@@ -171,7 +182,7 @@ impl DocumentSession {
             optional_digest(&path)?
         };
         let candidate_digest = digest(&bytes);
-        let (disk_source, disk_format) = decode(&bytes)?;
+        let (disk_source, disk_format, detected_ending) = decode(&bytes)?;
         if baseline != Some(candidate_digest) {
             publish(&path, &bytes, baseline.is_some(), || {
                 verify_baseline(&path, baseline)
@@ -181,6 +192,12 @@ impl DocumentSession {
         self.document.name = filename(&path);
         self.document.source = disk_source;
         self.document.format = disk_format;
+        self.document.preferred_line_ending = if disk_format.line_ending == LineEnding::None {
+            save_ending
+        } else {
+            detected_ending
+        };
+        self.document.line_ending_override = None;
         self.document.revision += 1;
         self.document.format_changed = false;
         self.document.recovered = false;
@@ -335,42 +352,60 @@ pub fn bounded_read(path: &Path, limit: u64) -> CommandResult<Vec<u8>> {
     Ok(bytes)
 }
 
-fn detect_format(source: &str, has_bom: bool) -> MarkdownFormat {
-    let mut endings = [false; 3];
+fn detect_format(source: &str, has_bom: bool) -> (MarkdownFormat, LineEnding) {
+    let mut counts = [0; 3];
+    let mut first_occurrences = [usize::MAX; 3];
+    let mut next_rank = 0;
     let mut bytes = source.bytes().peekable();
     while let Some(byte) = bytes.next() {
-        match byte {
+        let index = match byte {
             b'\r' if bytes.peek() == Some(&b'\n') => {
-                endings[1] = true;
                 bytes.next();
+                1
             }
-            b'\r' => endings[2] = true,
-            b'\n' => endings[0] = true,
-            _ => {}
+            b'\r' => 2,
+            b'\n' => 0,
+            _ => continue,
+        };
+        if counts[index] == 0 {
+            first_occurrences[index] = next_rank;
+            next_rank += 1;
+        }
+        counts[index] += 1;
+    }
+    let mut best = 0;
+    for index in 1..counts.len() {
+        if counts[index] > counts[best]
+            || counts[index] == counts[best] && first_occurrences[index] < first_occurrences[best]
+        {
+            best = index;
         }
     }
-    let line_ending = match endings {
-        [false, false, false] => LineEnding::None,
-        [true, false, false] => LineEnding::Lf,
-        [false, true, false] => LineEnding::Crlf,
-        [false, false, true] => LineEnding::Cr,
+    let preferred = [LineEnding::Lf, LineEnding::Crlf, LineEnding::Cr][best];
+    let line_ending = match next_rank {
+        0 => LineEnding::None,
+        1 => preferred,
         _ => LineEnding::Mixed,
     };
-    MarkdownFormat {
-        bom_byte_length: if has_bom { 3 } else { 0 },
-        line_ending,
-        has_trailing_line_ending: source.ends_with(['\r', '\n']),
-    }
+    (
+        MarkdownFormat {
+            bom_byte_length: if has_bom { 3 } else { 0 },
+            line_ending,
+            has_trailing_line_ending: source.ends_with(['\r', '\n']),
+        },
+        preferred,
+    )
 }
 
-fn decode(bytes: &[u8]) -> CommandResult<(String, MarkdownFormat)> {
+fn decode(bytes: &[u8]) -> CommandResult<(String, MarkdownFormat, LineEnding)> {
     let has_bom = bytes.starts_with(BOM);
     let source = std::str::from_utf8(bytes.strip_prefix(BOM).unwrap_or(bytes))
         .map_err(|_| "invalid-utf8")?;
     if source.contains('\0') {
         return Err("invalid-source");
     }
-    Ok((source.to_owned(), detect_format(source, has_bom)))
+    let (format, preferred) = detect_format(source, has_bom);
+    Ok((source.to_owned(), format, preferred))
 }
 
 fn editor_source(source: &str) -> String {
@@ -393,30 +428,25 @@ fn encode_verbatim(source: &str, has_bom: bool) -> CommandResult<Vec<u8>> {
     Ok(result)
 }
 
-pub fn encode(source: &str, format: MarkdownFormat) -> CommandResult<Vec<u8>> {
+fn encode(source: &str, format: MarkdownFormat) -> CommandResult<Vec<u8>> {
     if source.len() as u64 > MAX_DOCUMENT_BYTES {
         return Err("file-too-large");
     }
-    let (converted, _) = serialize_draft(source, format)?;
+    let converted = convert_line_endings(source, format.line_ending)?;
     encode_verbatim(&converted, format.bom_byte_length == 3)
 }
 
-pub fn serialize_draft(
-    source: &str,
-    format: MarkdownFormat,
-) -> CommandResult<(String, MarkdownFormat)> {
+fn convert_line_endings(source: &str, line_ending: LineEnding) -> CommandResult<String> {
     if source.contains('\0') {
         return Err("invalid-source");
     }
     let normalized = editor_source(source);
-    let converted = match format.line_ending {
+    Ok(match line_ending {
         LineEnding::Cr => normalized.replace('\n', "\r"),
         LineEnding::Crlf => normalized.replace('\n', "\r\n"),
         LineEnding::None | LineEnding::Lf => normalized,
-        LineEnding::Mixed => return Err("mixed-line-endings-read-only"),
-    };
-    let format = detect_format(&converted, format.bom_byte_length == 3);
-    Ok((converted, format))
+        LineEnding::Mixed => return Err("invalid-line-ending"),
+    })
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
@@ -676,22 +706,42 @@ mod tests {
     }
 
     #[test]
-    fn preserves_exact_mixed_bytes_when_copying_read_only_source() {
+    fn preserves_exact_mixed_bytes_when_saving_or_copying_unchanged_source() {
         let folder = tempfile::tempdir().unwrap();
         let original = folder.path().join("mixed.md");
         let copy = folder.path().join("copy.md");
-        fs::write(&original, b"# A\r\nB\n").unwrap();
+        let raw = b"\xef\xbb\xbf# A\r\nB  \nC";
+        fs::write(&original, raw).unwrap();
+        let original = original.canonicalize().unwrap();
+        let before = fs::metadata(&original).unwrap().modified().unwrap();
         let mut document = DocumentSession::open(original.clone()).unwrap();
-        assert_eq!(
-            document.save(original, "# Changed", 0).err(),
-            Some("mixed-line-endings-read-only")
-        );
-        document.save(copy.clone(), "# A\nB\n", 0).unwrap();
-        assert_eq!(fs::read(copy).unwrap(), b"# A\r\nB\n");
+        let saved = document.save(original.clone(), "# A\nB  \nC", 0).unwrap();
+        assert_eq!(saved.format.line_ending, LineEnding::Mixed);
+        assert_eq!(fs::read(&original).unwrap(), raw);
+        assert_eq!(fs::metadata(&original).unwrap().modified().unwrap(), before);
+        document.save(copy.clone(), "# A\nB  \nC", 1).unwrap();
+        assert_eq!(fs::read(copy).unwrap(), raw);
     }
 
     #[test]
-    fn normalizes_mixed_endings_in_memory_until_explicit_save() {
+    fn detects_majority_and_normalizes_mixed_endings_on_edited_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("majority.md");
+        let original = b"\xef\xbb\xbfA\r\nB\nC  \nD";
+        fs::write(&path, original).unwrap();
+        let path = path.canonicalize().unwrap();
+        let mut session = DocumentSession::open(path.clone()).unwrap();
+        assert_eq!(session.document.format.line_ending, LineEnding::Mixed);
+        assert_eq!(session.document.preferred_line_ending, LineEnding::Lf);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let saved = session.save(path.clone(), "AA\nB\nC  \nD", 0).unwrap();
+        assert_eq!(saved.format.line_ending, LineEnding::Lf);
+        assert!(!saved.format.has_trailing_line_ending);
+        assert_eq!(fs::read(path).unwrap(), b"\xef\xbb\xbfAA\nB\nC  \nD");
+    }
+
+    #[test]
+    fn keeps_first_occurrence_on_tie_and_manual_choice_until_explicit_save() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("mixed.md");
         let original = b"\xef\xbb\xbf# A\r\nB\nC\r";
@@ -699,15 +749,17 @@ mod tests {
         let path = path.canonicalize().unwrap();
         let mut session = DocumentSession::open(path.clone()).unwrap();
         let baseline = session.baseline;
+        assert_eq!(session.document.preferred_line_ending, LineEnding::Crlf);
 
         assert_eq!(
-            session.normalize_line_endings(LineEnding::Cr, 0).err(),
+            session.set_line_ending(Some(LineEnding::Mixed), 0).err(),
             Some("invalid-line-ending")
         );
-        let draft = session.normalize_line_endings(LineEnding::Crlf, 0).unwrap();
-        assert_eq!(draft.source, "# A\r\nB\r\nC\r\n");
+        let draft = session.set_line_ending(Some(LineEnding::Cr), 0).unwrap();
+        assert_eq!(draft.source, "# A\r\nB\nC\r");
         assert_eq!(draft.format.bom_byte_length, 3);
-        assert_eq!(draft.format.line_ending, LineEnding::Crlf);
+        assert_eq!(draft.format.line_ending, LineEnding::Mixed);
+        assert_eq!(draft.line_ending_override, Some(LineEnding::Cr));
         assert!(draft.format.has_trailing_line_ending);
         assert!(draft.format_changed);
         assert_eq!(draft.revision, 1);
@@ -717,17 +769,49 @@ mod tests {
             session.save(path.clone(), "# Edited\nB\nC\n", 0).err(),
             Some("revision-conflict")
         );
-        assert_eq!(
-            session.normalize_line_endings(LineEnding::Lf, 1).err(),
-            Some("line-endings-not-mixed")
-        );
-
-        let saved = session.save(path.clone(), "# Edited\nB\nC\n", 1).unwrap();
+        let saved = session.save(path.clone(), "# A\nB\nC\n", 1).unwrap();
         assert!(!saved.format_changed);
-        assert_eq!(
-            fs::read(path).unwrap(),
-            b"\xef\xbb\xbf# Edited\r\nB\r\nC\r\n"
-        );
+        assert_eq!(saved.format.line_ending, LineEnding::Cr);
+        assert_eq!(saved.line_ending_override, None);
+        assert_eq!(fs::read(path).unwrap(), b"\xef\xbb\xbf# A\rB\rC\r");
+    }
+
+    #[test]
+    fn returning_to_auto_cancels_pending_override_without_rewriting_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mixed.md");
+        let original = b"# A\r\nB\nC";
+        fs::write(&path, original).unwrap();
+        let path = path.canonicalize().unwrap();
+        let mut session = DocumentSession::open(path.clone()).unwrap();
+        let explicit = session.set_line_ending(Some(LineEnding::Crlf), 0).unwrap();
+        assert!(explicit.format_changed);
+        let auto = session.set_line_ending(None, explicit.revision).unwrap();
+        assert!(!auto.format_changed);
+        assert_eq!(auto.line_ending_override, None);
+        session
+            .save(path.clone(), "# A\nB\nC", auto.revision)
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn can_override_a_uniform_file_and_remember_choice_on_single_line() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("uniform.md");
+        fs::write(&path, b"A\nB").unwrap();
+        let path = path.canonicalize().unwrap();
+        let mut session = DocumentSession::open(path.clone()).unwrap();
+        let already_lf = session.set_line_ending(Some(LineEnding::Lf), 0).unwrap();
+        assert_eq!(already_lf.revision, 0);
+        assert!(!already_lf.format_changed);
+        let explicit = session.set_line_ending(Some(LineEnding::Crlf), 0).unwrap();
+        assert!(explicit.format_changed);
+        let saved = session.save(path.clone(), "A", explicit.revision).unwrap();
+        assert_eq!(saved.format.line_ending, LineEnding::None);
+        assert_eq!(saved.preferred_line_ending, LineEnding::Crlf);
+        session.save(path.clone(), "A\nB", saved.revision).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"A\r\nB");
     }
 
     #[test]
@@ -737,8 +821,8 @@ mod tests {
         fs::write(&path, b"# A\r\nB\nC").unwrap();
         let path = path.canonicalize().unwrap();
         let mut session = DocumentSession::open(path.clone()).unwrap();
-        let draft = session.normalize_line_endings(LineEnding::Lf, 0).unwrap();
-        assert_eq!(draft.source, "# A\nB\nC");
+        let draft = session.set_line_ending(Some(LineEnding::Lf), 0).unwrap();
+        assert_eq!(draft.source, "# A\r\nB\nC");
         assert!(!draft.format.has_trailing_line_ending);
 
         fs::write(&path, b"# External\r\n").unwrap();

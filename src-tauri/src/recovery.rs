@@ -1,6 +1,6 @@
 use crate::document::{
     CommandResult, DocumentSession, LineEnding, MAX_DOCUMENT_BYTES, MarkdownFormat, bounded_read,
-    filename, publish, relocated_path, serialize_draft,
+    filename, publish, relocated_path,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -33,6 +33,8 @@ pub struct RecoveryDraft {
     pub format: MarkdownFormat,
     #[serde(default)]
     preferred_line_ending: Option<LineEnding>,
+    #[serde(default)]
+    line_ending_override: Option<LineEnding>,
     baseline: [u8; 32],
 }
 
@@ -42,9 +44,6 @@ impl RecoveryDraft {
         session: &mut DocumentSession,
         source: String,
     ) -> CommandResult<()> {
-        if session.preferred_line_ending == LineEnding::Mixed {
-            return Err("mixed-line-endings-read-only");
-        }
         if source.len() as u64 > MAX_DOCUMENT_BYTES || source.contains('\0') {
             return Err(if source.contains('\0') {
                 "invalid-source"
@@ -59,7 +58,8 @@ impl RecoveryDraft {
             path: document.path.clone(),
             source,
             format: document.format,
-            preferred_line_ending: Some(session.preferred_line_ending),
+            preferred_line_ending: Some(document.preferred_line_ending),
+            line_ending_override: document.line_ending_override,
             baseline: session.baseline,
         };
         fs::create_dir_all(directory).map_err(|_| "draft-write-failed")?;
@@ -124,27 +124,44 @@ impl RecoveryDraft {
             .and_then(|path| DocumentSession::open(path).ok())
             .filter(|session| session.baseline == self.baseline);
         let mut session = attached.unwrap_or_else(DocumentSession::blank);
-        session.document.base_source = if session.document.path.is_some() {
-            Some(session.document.source.clone())
+        let preferred = self
+            .preferred_line_ending
+            .filter(|ending| ending.is_uniform());
+        let legacy_override = if session.document.path.is_some() {
+            session.document.base_source = Some(session.document.source.clone());
+            // Older builds serialized a pending mixed-file conversion as an
+            // already-uniform draft format. Preserve that explicit choice.
+            if session.document.format.line_ending == LineEnding::Mixed
+                && self.format.line_ending.is_uniform()
+            {
+                Some(preferred.unwrap_or(self.format.line_ending))
+            } else {
+                None
+            }
         } else {
+            session.document.format = self.format;
+            if self.format.line_ending.is_uniform() {
+                session.document.preferred_line_ending = self.format.line_ending;
+            }
             None
         };
-        let line_ending = self
-            .preferred_line_ending
-            .unwrap_or(self.format.line_ending);
-        let (source, format) = serialize_draft(
-            &self.source,
-            MarkdownFormat {
-                line_ending,
-                ..self.format
-            },
-        )?;
+        if (session.document.path.is_none()
+            || session.document.format.line_ending == LineEnding::None)
+            && let Some(preferred) = preferred
+        {
+            session.document.preferred_line_ending = preferred;
+        }
+        let line_ending_override = self
+            .line_ending_override
+            .filter(|ending| ending.is_uniform())
+            .or(legacy_override);
         session.document.document_id = self.id;
         session.document.name = self.name;
-        session.document.source = source;
-        session.document.format = format;
+        session.document.source = session.recovery_source(&self.source)?;
+        session.document.line_ending_override = line_ending_override;
+        session.document.format_changed = line_ending_override.is_some()
+            && session.document.format.line_ending != LineEnding::None;
         session.document.recovered = true;
-        session.preferred_line_ending = line_ending;
         Ok(session)
     }
 
@@ -459,9 +476,7 @@ mod tests {
         fs::write(&original, bytes).unwrap();
         let original = original.canonicalize().unwrap();
         let mut session = DocumentSession::open(original.clone()).unwrap();
-        let draft = session
-            .normalize_line_endings(crate::document::LineEnding::Crlf, 0)
-            .unwrap();
+        let draft = session.set_line_ending(Some(LineEnding::Crlf), 0).unwrap();
         let drafts = directory.path().join("drafts");
         RecoveryDraft::write(&drafts, &mut session, "# A\nB\n".into()).unwrap();
         assert_eq!(fs::read(&original).unwrap(), bytes);
@@ -472,8 +487,75 @@ mod tests {
             .unwrap();
         assert_eq!(recovered.document.path.as_deref(), Some(original.as_path()));
         assert_eq!(recovered.document.format, draft.format);
+        assert_eq!(recovered.document.preferred_line_ending, LineEnding::Crlf);
+        assert_eq!(
+            recovered.document.line_ending_override,
+            Some(LineEnding::Crlf)
+        );
+        assert!(recovered.document.format_changed);
         assert!(recovered.document.recovered);
         recovered.save(original.clone(), "# A\nB\n", 0).unwrap();
         assert_eq!(fs::read(original).unwrap(), b"\xef\xbb\xbf# A\r\nB\r\n");
+    }
+
+    #[test]
+    fn autosaves_mixed_edited_source_without_rewriting_original_and_restores_auto_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mixed.md");
+        let raw = b"\xef\xbb\xbfA\r\nB \nC\nD";
+        fs::write(&path, raw).unwrap();
+        let path = path.canonicalize().unwrap();
+        let mut session = DocumentSession::open(path.clone()).unwrap();
+        let drafts = directory.path().join("drafts");
+        let id = session.document.document_id.clone();
+        let edited = "AA\nB \nC\nD";
+        RecoveryDraft::write(&drafts, &mut session, edited.into()).unwrap();
+
+        let snapshot = session.snapshot().unwrap();
+        assert_eq!(snapshot.source, edited);
+        assert_eq!(snapshot.base_source.as_deref(), Some("A\r\nB \nC\nD"));
+        assert_eq!(snapshot.format.line_ending, LineEnding::Mixed);
+        assert_eq!(snapshot.preferred_line_ending, LineEnding::Lf);
+        assert_eq!(snapshot.line_ending_override, None);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+
+        let mut restored = RecoveryDraft::read(&drafts, &id)
+            .unwrap()
+            .restore(true)
+            .unwrap();
+        assert_eq!(restored.document.base_source, snapshot.base_source);
+        assert_eq!(restored.document.source, edited);
+        restored.save(path.clone(), "A\nB \nC\nD", 0).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        restored.save(path.clone(), edited, 1).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"\xef\xbb\xbfAA\nB \nC\nD");
+    }
+
+    #[test]
+    fn attaches_legacy_mixed_conversion_drafts_as_pending_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mixed.md");
+        fs::write(&path, b"A\r\nB\nC").unwrap();
+        let path = path.canonicalize().unwrap();
+        let session = DocumentSession::open(path.clone()).unwrap();
+        let draft = RecoveryDraft {
+            id: session.document.document_id.clone(),
+            name: session.document.name.clone(),
+            path: Some(path.clone()),
+            source: "A\nB\nC".into(),
+            format: MarkdownFormat {
+                line_ending: LineEnding::Lf,
+                ..session.document.format
+            },
+            baseline: session.baseline,
+            preferred_line_ending: Some(LineEnding::Lf),
+            line_ending_override: None,
+        };
+        let mut restored = draft.restore(true).unwrap();
+        assert_eq!(restored.document.format.line_ending, LineEnding::Mixed);
+        assert_eq!(restored.document.preferred_line_ending, LineEnding::Crlf);
+        assert_eq!(restored.document.line_ending_override, Some(LineEnding::Lf));
+        restored.save(path.clone(), "A\nB\nC", 0).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"A\nB\nC");
     }
 }

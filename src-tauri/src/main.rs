@@ -342,15 +342,15 @@ fn reload_markdown(window: WebviewWindow, document_id: String) -> CommandResult<
 }
 
 #[tauri::command]
-fn normalize_markdown_line_endings(
+fn set_markdown_line_ending(
     window: WebviewWindow,
     document_id: String,
     revision: u64,
-    line_ending: LineEnding,
+    line_ending: Option<LineEnding>,
 ) -> CommandResult<OpenedDocument> {
     lock_store(window.app_handle())?
         .get_mut(window.label(), &document_id)?
-        .normalize_line_endings(line_ending, revision)
+        .set_line_ending(line_ending, revision)
 }
 
 #[tauri::command]
@@ -633,7 +633,7 @@ fn main() {
             save_markdown,
             save_markdown_as,
             reload_markdown,
-            normalize_markdown_line_endings,
+            set_markdown_line_ending,
             write_markdown_draft,
             clear_markdown_draft,
             recover_markdown_drafts,

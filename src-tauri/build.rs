@@ -10,7 +10,7 @@ fn main() {
             "save_markdown",
             "save_markdown_as",
             "reload_markdown",
-            "normalize_markdown_line_endings",
+            "set_markdown_line_ending",
             "write_markdown_draft",
             "clear_markdown_draft",
             "recover_markdown_drafts",

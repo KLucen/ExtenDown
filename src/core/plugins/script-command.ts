@@ -1,4 +1,5 @@
-import { encodeMarkdownBytes, type MarkdownSourceFormat } from '../markdown-source.ts';
+import { editorToMarkdownText } from '../editor-text.ts';
+import { encodeMarkdownBytes, type MarkdownSourceFormat, type UniformMarkdownLineEnding } from '../markdown-source.ts';
 import type { ScriptPluginRecord } from './script-store.ts';
 
 export const SCRIPT_PERMISSION_LABELS = {
@@ -11,6 +12,7 @@ export interface ScriptDocument {
   readonly revision: number;
   readonly source: string;
   readonly format: MarkdownSourceFormat;
+  readonly preferredLineEnding?: UniformMarkdownLineEnding;
 }
 
 export interface ScriptCommandResult {
@@ -41,11 +43,11 @@ export function scriptCommandResult(value: unknown, record: ScriptPluginRecord, 
       throw new Error('插件当前没有提出文档修改的权限。');
     }
     if (typeof source !== 'string' || source.length > MAX_DOCUMENT_BYTES || source.includes('\r') ||
-      source.includes('\0') || source.startsWith('\uFEFF') || document.format.lineEnding === 'mixed') {
-      throw new Error('插件结果须为有效的 LF Markdown 文本，混合换行的文档为只读。');
+      source.includes('\0') || source.startsWith('\uFEFF')) {
+      throw new Error('插件结果须为有效的 LF Markdown 文本。');
     }
-    const diskSource = document.format.lineEnding === 'crlf' ? source.replaceAll('\n', '\r\n')
-      : document.format.lineEnding === 'cr' ? source.replaceAll('\n', '\r') : source;
+    const preferred = document.preferredLineEnding ?? (document.format.lineEnding === 'mixed' ? 'lf' : document.format.lineEnding);
+    const diskSource = editorToMarkdownText(source, preferred);
     if (encodeMarkdownBytes(diskSource, document.format.bomByteLength).byteLength > MAX_DOCUMENT_BYTES) {
       throw new Error('应用后的文档将超过 2 MiB。');
     }
@@ -55,5 +57,6 @@ export function scriptCommandResult(value: unknown, record: ScriptPluginRecord, 
 
 export function sameScriptDocument(current: ScriptDocument | null, snapshot: ScriptDocument): boolean {
   return current !== null && current.key === snapshot.key && current.revision === snapshot.revision &&
-    current.source === snapshot.source && current.format === snapshot.format;
+    current.source === snapshot.source && current.format === snapshot.format &&
+    current.preferredLineEnding === snapshot.preferredLineEnding;
 }

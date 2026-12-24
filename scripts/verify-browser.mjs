@@ -4,7 +4,8 @@ import { unzipSync, zipSync } from 'fflate';
 import { chromium } from 'playwright';
 import { preview } from 'vite';
 
-const server = await preview({ logLevel: 'error', preview: { port: 0 } });
+const server = await preview({ logLevel: 'error', preview: { port: 0 },
+  build: { outDir: process.env.PLAYWRIGHT_DIST_DIR ?? 'dist' } });
 const address = server.httpServer.address();
 assert.ok(address && typeof address === 'object');
 const origin = `http://127.0.0.1:${address.port}`;
@@ -22,6 +23,63 @@ async function readDownload(download) {
   const chunks = [];
   for await (const chunk of await download.createReadStream()) chunks.push(chunk);
   return Buffer.concat(chunks);
+}
+
+async function downloadMarkdown(page, action = '另存为') {
+  await page.locator('details.file-menu summary').click();
+  const download = page.waitForEvent('download');
+  const item = page.locator('details.file-menu').getByRole('button', { name: new RegExp(`^${action}(?:\\s|$)`, 'u') });
+  await item.click();
+  const file = await download;
+  assert.equal(file.suggestedFilename(), 'regression.md');
+  return readDownload(file);
+}
+
+async function changeSaveLineEnding(page, format, action = '应用') {
+  await page.getByRole('button', { name: '换行格式', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '保存换行格式' });
+  await dialog.getByRole('radio', { name: new RegExp(`^${format}(?:\\s|$)`, 'u') }).check();
+  await dialog.getByRole('button', { name: action, exact: true }).click();
+  await dialog.waitFor({ state: 'hidden' });
+}
+
+async function dragPreviewSelection(page, start, end, quote) {
+  const point = ({ block, text, offset }) => block.evaluate((element, { text, offset }) => {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.nodeValue !== text) continue;
+      const range = document.createRange();
+      range.setStart(node, offset);
+      range.collapse(true);
+      const rect = range.getBoundingClientRect();
+      return { x: rect.left, y: rect.top + rect.height / 2 };
+    }
+    throw new Error(`Could not find ${JSON.stringify(text)} in the preview block`);
+  }, { text, offset });
+  const first = await point(start);
+  const last = await point(end);
+  await page.mouse.move(first.x, first.y);
+  await page.mouse.down();
+  await page.mouse.move(last.x, last.y, { steps: 12 });
+  await page.mouse.up();
+  const selected = await page.evaluate(() => document.getSelection()?.toString());
+  if (typeof quote === 'string') assert.equal(selected, quote);
+  else assert.match(selected, quote);
+  return first;
+}
+
+async function expectEditorSource(page, source) {
+  await page.waitForFunction(expected => {
+    const lines = document.querySelectorAll('.cm-content .cm-line');
+    return [...lines].map(line => line.textContent).join('\n') === expected;
+  }, source, { timeout: 5000 });
+}
+
+async function expectPreviewParagraphs(page, texts) {
+  await page.waitForFunction(expected => {
+    const paragraphs = [...document.querySelectorAll('.preview-pane article > p')];
+    return paragraphs.length === expected.length && paragraphs.every((p, index) => p.textContent === expected[index]);
+  }, texts, { timeout: 5000 });
 }
 
 function pngSize(bytes) {
@@ -42,6 +100,211 @@ function commandPackage(name, id) {
 try {
   const channel = process.env.PLAYWRIGHT_CHANNEL;
   browser = await chromium.launch(channel ? { channel } : {});
+
+  await test('mixed line endings are editable and browser downloads preserve or normalize the exact document bytes', async () => {
+    const page = await browser.newPage({ viewport: { width: 1240, height: 720 } });
+    try {
+      const original = Buffer.from('\uFEFF首段  \n第二行\r\n\r\n第三行\r\n\r尾行');
+      const normalized = '首段  \n第二行\n\n第三行\n\n尾行';
+      await openDocument(page, original);
+      await page.getByText(/检测到混合换行/u).waitFor({ timeout: 5000 });
+      await expectEditorSource(page, normalized);
+      assert.equal(await page.locator('.cm-content').getAttribute('aria-readonly'), 'false');
+      assert.deepEqual(await downloadMarkdown(page), original);
+
+      await page.locator('.cm-content').click();
+      await page.keyboard.press('Control+End');
+      await page.keyboard.insertText('追加');
+      await expectEditorSource(page, normalized + '追加');
+      await page.keyboard.press('Control+Z');
+      await expectEditorSource(page, normalized);
+      assert.deepEqual(await downloadMarkdown(page), original, 'undoing all edits should give an exact Save As copy');
+
+      await page.locator('.cm-content').click();
+      await page.keyboard.press('Control+End');
+      await page.keyboard.insertText('追加');
+      await expectEditorSource(page, normalized + '追加');
+      assert.deepEqual(await downloadMarkdown(page, '保存'), Buffer.from('\uFEFF' +
+        (normalized + '追加').replaceAll('\n', '\r\n')));
+    } finally {
+      await page.close();
+    }
+  });
+
+  await test('the save format can override mixed detection without changing document text', async () => {
+    const page = await browser.newPage({ viewport: { width: 1240, height: 720 } });
+    try {
+      const original = Buffer.from('\uFEFFOne  \r\nTwo\nThree\r\nFour\r\n');
+      const normalized = 'One  \nTwo\nThree\nFour\n';
+      await openDocument(page, original);
+      await expectEditorSource(page, normalized);
+
+      await changeSaveLineEnding(page, 'LF', '取消');
+      assert.deepEqual(await downloadMarkdown(page), original, 'canceling is non-destructive');
+      await changeSaveLineEnding(page, 'LF');
+      await expectEditorSource(page, normalized);
+      assert.deepEqual(await downloadMarkdown(page), Buffer.from('\uFEFF' + normalized));
+
+      await changeSaveLineEnding(page, 'CR');
+      await expectEditorSource(page, normalized);
+      assert.deepEqual(await downloadMarkdown(page), Buffer.from('\uFEFF' + normalized.replaceAll('\n', '\r')));
+
+      await changeSaveLineEnding(page, '自动');
+      await expectEditorSource(page, normalized);
+      assert.deepEqual(await downloadMarkdown(page), original);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await test('preview selection replaces text across plain and bold runs with keys and IME', async () => {
+    const page = await browser.newPage({ viewport: { width: 1240, height: 720 } });
+    try {
+      const source = 'before **strong** after';
+      const reading = await openDocument(page, source);
+      await expectPreviewParagraphs(page, ['before strong after']);
+      const paragraph = reading.locator('article > p');
+      await dragPreviewSelection(page, { block: paragraph, text: 'before ', offset: 4 },
+        { block: paragraph, text: 'strong', offset: 3 }, 're str');
+      await page.keyboard.press('X');
+      await expectPreviewParagraphs(page, ['befoXong after']);
+      await expectEditorSource(page, 'befoX**ong** after');
+      assert.equal(await paragraph.locator('strong').textContent(), 'ong');
+
+      await page.keyboard.press('Y');
+      await expectPreviewParagraphs(page, ['befoXYong after']);
+      await expectEditorSource(page, 'befoXY**ong** after');
+
+      await reading.locator('article > p[data-reader-editable="true"]').waitFor({ timeout: 5000 });
+      await dragPreviewSelection(page, { block: paragraph, text: 'befoXY', offset: 4 },
+        { block: paragraph, text: 'ong', offset: 1 }, 'XYo');
+      const ime = await page.context().newCDPSession(page);
+      try {
+        await ime.send('Input.imeSetComposition', { text: 'tih', selectionStart: 3, selectionEnd: 3 });
+        await expectPreviewParagraphs(page, ['befotihng after']);
+        await expectEditorSource(page, 'befoXY**ong** after');
+        await ime.send('Input.imeSetComposition', { text: '替换', selectionStart: 2, selectionEnd: 2 });
+        await ime.send('Input.insertText', { text: '替换' });
+        await expectEditorSource(page, 'befo替换**ng** after');
+        await expectPreviewParagraphs(page, ['befo替换ng after']);
+      } finally {
+        await ime.detach();
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
+  await test('preview selection can extend out of an active paragraph and leave a caret after deleting it', async () => {
+    const page = await browser.newPage({ viewport: { width: 1240, height: 720 } });
+    try {
+      const source = 'Alpha first\n\nSecond omega';
+      const reading = await openDocument(page, source);
+      const paragraphs = reading.locator('article > p');
+      const start = async () => {
+        await paragraphs.first().click();
+        await reading.locator('article > p[data-reader-editable="true"]').waitFor({ timeout: 5000 });
+      };
+      await expectPreviewParagraphs(page, ['Alpha first', 'Second omega']);
+      await start();
+      await dragPreviewSelection(page, { block: paragraphs.first(), text: 'Alpha first', offset: 6 },
+        { block: paragraphs.last(), text: 'Second omega', offset: 7 }, /^first\s+Second $/u);
+      await page.keyboard.press('X');
+      await expectEditorSource(page, 'Alpha Xomega');
+      await page.getByRole('button', { name: '撤销', exact: true }).click();
+      await expectPreviewParagraphs(page, ['Alpha first', 'Second omega']);
+
+      await start();
+      await dragPreviewSelection(page, { block: paragraphs.first(), text: 'Alpha first', offset: 0 },
+        { block: paragraphs.last(), text: 'Second omega', offset: 0 }, /^Alpha first\s*$/u);
+      await page.keyboard.press('Delete');
+      await expectEditorSource(page, 'Second omega');
+      await page.keyboard.press('Y');
+      await expectEditorSource(page, 'YSecond omega');
+    } finally {
+      await page.close();
+    }
+  });
+
+  await test('preview selection supports cross-paragraph delete, paste, cut, and undo', async () => {
+    const page = await browser.newPage({ viewport: { width: 1240, height: 720 } });
+    try {
+      await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+      const source = 'Alpha first\n\nSecond omega\n\nUntouched paragraph';
+      const initial = ['Alpha first', 'Second omega', 'Untouched paragraph'];
+      const reading = await openDocument(page, source);
+      const modes = page.getByRole('group', { name: '编辑视图' });
+      await modes.getByRole('button', { name: '预览', exact: true }).click();
+      const paragraphs = reading.locator('article > p');
+      const selectAcross = () => dragPreviewSelection(page,
+        { block: paragraphs.nth(0), text: 'Alpha first', offset: 6 },
+        { block: paragraphs.nth(1), text: 'Second omega', offset: 7 }, /^first\s+Second $/u);
+      const undo = async () => {
+        await page.getByRole('button', { name: '撤销', exact: true }).click();
+        await expectPreviewParagraphs(page, initial);
+      };
+      await expectPreviewParagraphs(page, initial);
+      await selectAcross();
+      await page.keyboard.press('Backspace');
+      await expectPreviewParagraphs(page, ['Alpha omega', 'Untouched paragraph']);
+      await reading.locator('article > p[data-reader-editable="true"]').waitFor({ timeout: 5000 });
+      await page.keyboard.press('Control+z');
+      await expectPreviewParagraphs(page, initial);
+
+      await selectAcross();
+      await page.keyboard.insertText('替换');
+      await expectPreviewParagraphs(page, ['Alpha 替换omega', 'Untouched paragraph']);
+      await undo();
+
+      await page.evaluate(() => navigator.clipboard.write([new ClipboardItem({
+        'text/plain': new Blob(['pasted string '], { type: 'text/plain' }),
+        'text/html': new Blob(['<em>different HTML</em>'], { type: 'text/html' }),
+      })]));
+      await selectAcross();
+      await page.keyboard.press('Control+v');
+      await expectPreviewParagraphs(page, ['Alpha pasted string omega', 'Untouched paragraph']);
+      assert.equal(await paragraphs.first().locator('em').count(), 0);
+      await undo();
+
+      await selectAcross();
+      await page.keyboard.press('Control+x');
+      await expectPreviewParagraphs(page, ['Alpha omega', 'Untouched paragraph']);
+      assert.match(await page.evaluate(() => navigator.clipboard.readText()), /^first\s+Second $/u);
+      await undo();
+
+      const start = await selectAcross();
+      await page.mouse.click(start.x + 3, start.y, { button: 'right' });
+      const menu = page.getByRole('menu', { name: '预览文字操作' });
+      await menu.getByRole('menuitem', { name: /剪切/u }).click();
+      await expectPreviewParagraphs(page, ['Alpha omega', 'Untouched paragraph']);
+      await modes.getByRole('button', { name: '并排', exact: true }).click();
+      await expectEditorSource(page, 'Alpha omega\n\nUntouched paragraph');
+      await undo();
+      await expectEditorSource(page, source);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await test('preview selection cannot replace text across a protected fenced code block', async () => {
+    const page = await browser.newPage({ viewport: { width: 1240, height: 720 } });
+    try {
+      const source = 'Alpha first\n\n```txt\nKEEP THIS\n```\n\nSecond omega';
+      const reading = await openDocument(page, source);
+      await expectPreviewParagraphs(page, ['Alpha first', 'Second omega']);
+      await reading.locator('pre').getByText('KEEP THIS').waitFor();
+      const paragraphs = reading.locator('article > p');
+      await dragPreviewSelection(page, { block: paragraphs.first(), text: 'Alpha first', offset: 6 },
+        { block: paragraphs.last(), text: 'Second omega', offset: 7 }, /^first[\s\S]*KEEP THIS[\s\S]*Second $/u);
+      await page.keyboard.press('Delete');
+      await reading.locator('.preview-edit-feedback[role="status"]').waitFor({ timeout: 5000 });
+      await expectEditorSource(page, source);
+      await expectPreviewParagraphs(page, ['Alpha first', 'Second omega']);
+      assert.match(await reading.locator('pre').textContent(), /KEEP THIS/u);
+    } finally {
+      await page.close();
+    }
+  });
 
   await test('startup view preferences persist and the status bar counts Markdown words', async () => {
     const page = await browser.newPage({ viewport: { width: 1240, height: 720 } });

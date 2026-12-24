@@ -19,10 +19,10 @@ import {
   type EditorCommandId, type EditorSelection, type ShortcutOverrides, type SourcePatch,
 } from '../core/editor-commands.ts';
 import { buildPreviewBlockCommandPatch } from '../core/preview-block-commands.ts';
-import { buildMappedPreviewFormatPatch, buildPreviewReplacementPatch, mapPreviewTextSelection } from '../core/preview-selection.ts';
-import { PreviewLinkDialog, readPreviewSelection, type PreviewTextSelection } from './preview-selection-actions';
+import { buildMappedPreviewFormatPatch, buildPreviewRangePatch, buildPreviewReplacementPatch, mapPreviewTextSelection, type PreviewRangePatch, type PreviewRangePoint } from '../core/preview-selection.ts';
+import { PreviewLinkDialog, previewSelectionPoint, readPreviewSelection, selectionTouchesProtectedElement, type PreviewTextSelection } from './preview-selection-actions';
 import { SelectionCommandMenu } from './source-command-menu';
-import { ReaderEditableBlock, readerCaretOffset } from './reader-editable-block';
+import { ReaderEditableBlock, readerCaretOffset, readerCaretRange } from './reader-editable-block';
 import { ReaderMarkdown } from './reader-markdown';
 import { PreviewTableEditor } from './preview-table-editor';
 import { PreviewCodeBlock } from './preview-code-block';
@@ -59,6 +59,7 @@ export interface PreviewEditing extends PreviewVersion {
   readonly isCurrent: () => boolean;
   readonly onEdit: (request: PreviewRangeEdit) => PreviewSnapshot | null;
   readonly onOpenSource: (range: PreviewSourceRange) => boolean;
+  readonly onHistory?: (direction: 'undo' | 'redo') => void;
   readonly shortcuts?: ShortcutOverrides;
   readonly formatRequest?: { readonly sequence: number; readonly command: PreviewFormatCommand };
   readonly onFormatSelectionChange: (selected: boolean) => void;
@@ -137,6 +138,7 @@ interface PreviewCommandTarget {
   readonly source: string;
   readonly selected: Omit<PreviewTextSelection, 'range' | 'anchor' | 'editElement'>;
   readonly mapped: ReturnType<typeof mapPreviewTextSelection>;
+  readonly protectedElement: boolean;
 }
 
 interface PreviewSelectionMenuRequest extends PreviewCommandTarget {
@@ -409,6 +411,9 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
   const article = useRef<HTMLElement>(null);
   const handledFormatRequest = useRef(0);
   const restoreFocus = useRef<number | undefined>(undefined);
+  const rangeCaret = useRef<{ documentKey: string; source: string; caret: PreviewRangePoint } | undefined>(undefined);
+  const rangePress = useRef<{ pointerId: number; element: HTMLElement; anchor: PreviewRangePoint; x: number; y: number } | undefined>(undefined);
+  const rangeDrag = useRef<{ documentKey: string; source: string; anchor: PreviewRangePoint; focus: PreviewRangePoint } | undefined>(undefined);
   const textPress = useRef<PreviewTextPress | null>(null);
   const splitTarget = useRef<{ documentKey: string; source: string; offset: number } | null>(null);
   const cellPress = useRef<PreviewCellPress | null>(null);
@@ -427,7 +432,7 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
     const change = editing?.onFormatSelectionChange;
     if (!change || !editable) return;
     function update() {
-      const selected = readPreviewSelection(article.current);
+      const selected = readPreviewSelection(article.current, projection.snapshot.bomOffset);
       change?.(selected?.blockStart !== undefined && selected.selection.end > selected.selection.start);
     }
     update();
@@ -436,7 +441,7 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
       document.removeEventListener('selectionchange', update);
       change(false);
     };
-  }, [editable, editing?.onFormatSelectionChange]);
+  }, [editable, editing?.onFormatSelectionChange, projection.snapshot.bomOffset]);
   const setActivity = useCallback((kind: PreviewActivity, active: boolean) => {
     if (activity.current.has(kind) === active) return;
     if (active) activity.current.add(kind);
@@ -486,37 +491,168 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
   const selectionTarget = (selected: PreviewTextSelection): PreviewCommandTarget | undefined => {
     if (!editing?.isCurrent()) return;
     const accepted = activeEdit?.accepted;
-    const blockStart = selected.blockStart;
+    const blockStart = selected.blockStart === undefined ? undefined
+      : selected.blockStart + offsetShift(selected.blockStart - projection.snapshot.bomOffset);
     const activeElement = selected.editElement;
     const activeSelection = activeElement?.contains(selected.range.endContainer) &&
       (activeText?.offset === Number(activeElement.dataset.sourceBlockStart) ||
         activeCell?.cell.offset === Number(activeElement.dataset.sourceBlockStart));
-    const displayedSource = activeSelection && accepted ? accepted.source : activeSource;
-    const version = { documentKey: editing.documentKey, revision: activeSelection && accepted ? accepted.revision : editing.revision };
-    const mapped = blockStart !== undefined && displayedSource === source
-      ? mapPreviewTextSelection(parseMarkdownSnapshot(displayedSource),
-        blockStart - Number(displayedSource.startsWith('\uFEFF')), selected.text, selected.selection)
+    const currentSource = accepted?.source ?? source;
+    const version = { documentKey: editing.documentKey, revision: accepted?.revision ?? editing.revision };
+    const mapped = blockStart !== undefined && (activeSelection || currentSource === source)
+      ? mapPreviewTextSelection(parseMarkdownSnapshot(currentSource),
+        blockStart - Number(currentSource.startsWith('\uFEFF')), selected.text, selected.selection)
       : undefined;
-    return { source: displayedSource, version, mapped,
-      selected: { blockStart, text: selected.text, quote: selected.quote, selection: selected.selection } };
+    const shift = (point: PreviewRangePoint) => ({ ...point, blockStart: point.blockStart + offsetShift(point.blockStart) });
+    const endpoints = selected.endpoints && { start: shift(selected.endpoints.start), end: shift(selected.endpoints.end) };
+    return { source: currentSource, version, mapped, protectedElement: selectionTouchesProtectedElement(selected.range),
+      selected: { blockStart, text: selected.text, quote: selected.quote, selection: selected.selection, endpoints } };
   };
   const targetCurrent = (target: PreviewCommandTarget) => {
     const current = authority.current;
     return current?.documentKey === target.version.documentKey && current.revision === target.version.revision && current.isCurrent();
   };
-  const applySelectionPatch = (patch: SourcePatch, target: PreviewCommandTarget) => {
+  const applySelectionPatch = (patch: PreviewRangePatch, target: PreviewCommandTarget, resume = false) => {
     if (!targetCurrent(target) || !canEditSelection()) return false;
     const { start, end, expected, insert, selection } = patch;
     const updated = applyPatch({ from: start, to: end, expected, insert, selection }, target.version, target.source);
     if (!updated) return false;
-    window.getSelection()?.removeAllRanges();
+    article.current?.ownerDocument.getSelection()?.removeAllRanges();
     setDraft(false);
     setFeedback(undefined);
     if (activeText) setActiveText(null);
     if (activeCell) setActiveCell(undefined);
-    if (target.selected.blockStart !== undefined) restoreFocus.current = target.selected.blockStart - Number(target.source.startsWith('\uFEFF'));
+    if (resume && target.selected.endpoints) {
+      const caret = patch.caret ?? { blockStart: target.selected.endpoints.start.blockStart, offset: 0 };
+      rangeCaret.current = { ...target.version, source: updated.source, caret };
+      setEmptyParagraph(patch.caret ? undefined : {
+        offset: caret.blockStart, source: updated.source, documentKey: target.version.documentKey,
+      });
+    } else if (target.selected.blockStart !== undefined) {
+      restoreFocus.current = target.selected.blockStart - Number(target.source.startsWith('\uFEFF'));
+    }
     return true;
   };
+  const replacementPatch = (target: PreviewCommandTarget, insert: string) => {
+    if (target.protectedElement) return;
+    const { selected, source: selectedSource } = target;
+    const patch = selected.endpoints && buildPreviewRangePatch(selectedSource, selected.endpoints, insert);
+    if (patch) return { patch, resume: true };
+    if (selected.blockStart === undefined || !target.mapped?.replace) return;
+    const snapshot = parseMarkdownSnapshot(selectedSource);
+    const fallback = buildPreviewReplacementPatch(snapshot, selected.blockStart - snapshot.bomOffset, selected.text, selected.selection, insert);
+    if (fallback) return { patch: fallback, resume: false };
+  };
+  const replaceSelection = (target: PreviewCommandTarget, insert: string, copy?: () => void) => {
+    if (!targetCurrent(target) || !canEditSelection()) return false;
+    const result = replacementPatch(target, insert);
+    if (result) {
+      try { copy?.(); } catch {
+        report(target.selected.blockStart ?? 0, '无法访问剪贴板。');
+        return false;
+      }
+      if (applySelectionPatch(result.patch, target, result.resume)) return true;
+    }
+    report(target.selected.blockStart ?? 0, '当前选区无法安全替换，请在源码中继续。', insert || undefined);
+    return false;
+  };
+  useLayoutEffect(() => {
+    const root = article.current;
+    if (!root || !editable) return;
+    const owner = root.ownerDocument;
+    const selectionFor = (event: Event) => {
+      const element = event.target;
+      if (event.defaultPrevented || !(element instanceof HTMLElement) ||
+        !(root.contains(element) || element === root.parentElement || element === owner.body) ||
+        element.closest('input, textarea, select, button, [data-preview-chrome], dialog') || !canEditSelection()) return;
+      return readPreviewSelection(root, projection.snapshot.bomOffset);
+    };
+    const nativeLeaf = (event: Event, selected: PreviewTextSelection) => {
+      const element = selected.editElement;
+      return Boolean(element?.contains(selected.range.endContainer) && element.contains(event.target as Node) &&
+        element.matches('.preview-inline-editor, .preview-cell-editor'));
+    };
+    const change = (event: Event, selected: PreviewTextSelection, insert: string, copy?: () => void) => {
+      if (nativeLeaf(event, selected)) return;
+      const target = selectionTarget(selected);
+      if (!target) return;
+      event.preventDefault();
+      replaceSelection(target, insert, copy);
+    };
+    const keyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      const element = event.target;
+      if (authority.current?.onHistory && canEditSelection() && element instanceof HTMLElement &&
+        root.contains(element) && element.closest('[data-reader-editable="true"]')) {
+        const mac = /Macintosh|Mac OS X/u.test(navigator.userAgent);
+        const shortcut = shortcutForKey(event, mac);
+        const overrides = editing?.shortcuts ?? {};
+        const undo = shortcut && commandShortcut(EDITOR_COMMANDS['edit.undo'], overrides, mac) === shortcut;
+        const redo = shortcut && (commandShortcut(EDITOR_COMMANDS['edit.redo'], overrides, mac) === shortcut ||
+          !mac && shortcut === 'Mod+Shift+Z' && !Object.hasOwn(overrides, 'edit.redo'));
+        if (undo || redo) {
+          event.preventDefault();
+          setActiveText(null);
+          setActiveCell(undefined);
+          setEmptyParagraph(undefined);
+          root.parentElement?.focus({ preventScroll: true });
+          authority.current.onHistory(undo ? 'undo' : 'redo');
+          return;
+        }
+      }
+      const selected = selectionFor(event);
+      if (!selected) return;
+      if (event.key === 'Backspace' || event.key === 'Delete') change(event, selected, '');
+      else if (!event.ctrlKey && !event.metaKey && !event.altKey && !selected.editElement &&
+        Array.from(event.key).length === 1) change(event, selected, event.key);
+    };
+    const beforeInput = (event: InputEvent) => {
+      if (event.isComposing || !event.cancelable) return;
+      const selected = selectionFor(event);
+      if (!selected) return;
+      if ((event.inputType === 'insertText' || event.inputType === 'insertReplacementText') && event.data) {
+        change(event, selected, event.data);
+      } else if (event.inputType.startsWith('delete')) {
+        change(event, selected, '');
+      }
+    };
+    const clipboard = (event: ClipboardEvent) => {
+      const selected = selectionFor(event);
+      if (!selected || !event.clipboardData) return;
+      if (event.type === 'paste') {
+        const insert = event.clipboardData.getData('text/plain');
+        if (insert) change(event, selected, insert);
+      } else if (selected.quote) {
+        change(event, selected, '', () => event.clipboardData?.setData('text/plain', selected.quote));
+      }
+    };
+    owner.addEventListener('keydown', keyDown, true);
+    owner.addEventListener('beforeinput', beforeInput, true);
+    owner.addEventListener('cut', clipboard, true);
+    owner.addEventListener('paste', clipboard, true);
+    return () => {
+      owner.removeEventListener('keydown', keyDown, true);
+      owner.removeEventListener('beforeinput', beforeInput, true);
+      owner.removeEventListener('cut', clipboard, true);
+      owner.removeEventListener('paste', clipboard, true);
+    };
+  });
+  useLayoutEffect(() => {
+    const pending = rangeDrag.current;
+    const root = article.current;
+    if (!pending || !root || !ready || !editing) return;
+    rangeDrag.current = undefined;
+    if (pending.documentKey !== editing.documentKey || pending.source !== source) return;
+    const caret = ({ blockStart, text, offset }: PreviewRangePoint) => {
+      const element = root.querySelector<HTMLElement>(
+        `:is(p, h1, h2, h3, h4, h5, h6)[data-preview-anchor="${blockStart + projection.snapshot.bomOffset}"]`);
+      if (element && element.textContent === text) return readerCaretRange(element, offset);
+    };
+    const anchor = caret(pending.anchor);
+    const focus = caret(pending.focus);
+    if (!anchor || !focus) return;
+    root.ownerDocument.getSelection()?.setBaseAndExtent(anchor.startContainer, anchor.startOffset, focus.startContainer, focus.startOffset);
+  });
   const formatSelection = (command: PreviewFormatCommand, target: PreviewCommandTarget, destination?: string) => {
     const { selected, source: selectedSource } = target;
     if (!targetCurrent(target) || !canEditSelection() || selected.blockStart === undefined) return false;
@@ -540,7 +676,7 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
   useEffect(() => {
     if (!formatRequest || formatRequest.sequence <= handledFormatRequest.current) return;
     handledFormatRequest.current = formatRequest.sequence;
-    const selected = readPreviewSelection(article.current);
+    const selected = readPreviewSelection(article.current, projection.snapshot.bomOffset);
     if (selected) formatFromSelection(formatRequest.command, selectionTarget(selected));
   }, [formatRequest]);
 
@@ -550,7 +686,7 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
     selectionMenu.returnFocus.focus({ preventScroll: true });
   }, [selectionMenu]);
   const openSelectionMenu = (clicked: EventTarget, position?: { x: number; y: number }) => {
-    const selected = readPreviewSelection(article.current);
+    const selected = readPreviewSelection(article.current, projection.snapshot.bomOffset);
     if (!selected?.quote || !(clicked instanceof Node) ||
       (position && !selected.range.intersectsNode(clicked))) return false;
     const target = selectionTarget(selected);
@@ -563,8 +699,9 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
   };
   const commandEnabled = (id: EditorCommandId, target: PreviewCommandTarget) => {
     if (id === 'edit.copy') return Boolean(target.selected.quote);
-    if (!canEditSelection() || !target.mapped || !targetCurrent(target)) return false;
-    if (id === 'edit.cut' || id === 'edit.paste') return Boolean(target.mapped.replace);
+    if (!canEditSelection() || !targetCurrent(target)) return false;
+    if (id === 'edit.cut' || id === 'edit.paste') return Boolean(replacementPatch(target, id === 'edit.cut' ? '' : 'x'));
+    if (!target.mapped) return false;
     if (id === 'format.inline-code' && !target.mapped.inline && target.selected.blockStart !== undefined) {
       const snapshot = parseMarkdownSnapshot(target.source);
       return Boolean(buildMappedPreviewFormatPatch(snapshot, target.selected.blockStart - snapshot.bomOffset,
@@ -585,13 +722,9 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
         if (id === 'edit.copy') { await navigator.clipboard.writeText(selected.quote); return; }
         const input = id === 'edit.paste' ? await navigator.clipboard.readText() : '';
         if (id === 'edit.paste' && !input) return;
-        if (!targetCurrent(target) || !canEditSelection() || selected.blockStart === undefined) return;
-        const snapshot = parseMarkdownSnapshot(selectedSource);
-        const patch = buildPreviewReplacementPatch(snapshot, selected.blockStart - snapshot.bomOffset, selected.text, selected.selection, input);
-        if (patch && id === 'edit.cut') await navigator.clipboard.writeText(selected.quote);
-        if (!patch || !applySelectionPatch(patch, target)) {
-          report(selected.blockStart, '当前选区无法安全替换，请在源码中继续。', input || undefined);
-        }
+        if (!targetCurrent(target) || !canEditSelection()) return;
+        if (id === 'edit.cut' && replacementPatch(target, input)) await navigator.clipboard.writeText(selected.quote);
+        replaceSelection(target, input);
       } catch { report(selected.blockStart ?? 0, '无法访问剪贴板。'); }
       return;
     }
@@ -661,6 +794,22 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
     if (!target || !ready || !editing) return;
     if (target.documentKey === editing.documentKey && target.source === source) startText(target.offset, 0);
     splitTarget.current = null;
+  });
+  useLayoutEffect(() => {
+    const target = rangeCaret.current;
+    if (!target || !ready || !editing) return;
+    if (target.documentKey !== editing.documentKey) {
+      rangeCaret.current = undefined;
+      return;
+    }
+    if (target.source !== source) return;
+    rangeCaret.current = undefined;
+    const { blockStart, offset } = target.caret;
+    if (edits?.text.has(blockStart) || blockStart === blankOffset) {
+      startText(blockStart, offset);
+    } else {
+      article.current?.querySelector<HTMLElement>(`[data-preview-anchor="${blockStart + projection.snapshot.bomOffset}"]`)?.focus({ preventScroll: true });
+    }
   });
   const startPressedText = () => {
     const press = textPress.current;
@@ -863,7 +1012,7 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
           event.stopPropagation();
           return;
         }
-        const selected = readPreviewSelection(article.current);
+        const selected = readPreviewSelection(article.current, projection.snapshot.bomOffset);
         if (!selected || !canEditSelection()) return;
         const mac = /Macintosh|Mac OS X/u.test(navigator.userAgent);
         const shortcut = shortcutForKey(event, mac);
@@ -876,6 +1025,13 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
       onPointerDownCapture={event => {
         cellPress.current = null;
         textPress.current = null;
+        rangePress.current = undefined;
+        if (activeText && event.isPrimary && event.button === 0 && event.target instanceof HTMLElement) {
+          const element = event.target.closest<HTMLElement>('[data-reader-editable="true"]');
+          const range = event.currentTarget.ownerDocument.caretRangeFromPoint?.(event.clientX, event.clientY);
+          const anchor = range && previewSelectionPoint(event.currentTarget, range.startContainer, range.startOffset, projection.snapshot.bomOffset);
+          if (element && anchor) rangePress.current = { pointerId: event.pointerId, element, anchor, x: event.clientX, y: event.clientY };
+        }
         if (event.isPrimary && event.button === 0 && activeEdit && event.target instanceof Element) {
           const target = event.target.closest<HTMLElement>('[data-preview-cell]');
           const editor = target?.querySelector<HTMLElement>('.preview-cell-editor');
@@ -903,6 +1059,21 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
           offset: offset + offsetShift(offset), text, caret: caret ?? text.length, pointerId: event.pointerId, x: event.clientX, y: event.clientY, released: false };
       }}
       onPointerUpCapture={event => {
+        const rangeStart = rangePress.current;
+        if (rangeStart?.pointerId === event.pointerId) {
+          rangePress.current = undefined;
+          if (activeText && canEditSelection() && Math.hypot(event.clientX - rangeStart.x, event.clientY - rangeStart.y) > 4) {
+            const range = event.currentTarget.ownerDocument.caretRangeFromPoint?.(event.clientX, event.clientY);
+            const focus = range && !rangeStart.element.contains(range.startContainer) &&
+              previewSelectionPoint(event.currentTarget, range.startContainer, range.startOffset, projection.snapshot.bomOffset);
+            if (focus) {
+              rangeDrag.current = { documentKey: activeText.documentKey, source: activeText.accepted.source,
+                anchor: { ...rangeStart.anchor, blockStart: rangeStart.anchor.blockStart + offsetShift(rangeStart.anchor.blockStart) },
+                focus: { ...focus, blockStart: focus.blockStart + offsetShift(focus.blockStart) } };
+              event.currentTarget.parentElement?.focus({ preventScroll: true });
+            }
+          }
+        }
         const pressedCell = cellPress.current;
         if (pressedCell?.pointerId === event.pointerId) {
           if (Math.hypot(event.clientX - pressedCell.x, event.clientY - pressedCell.y) > 4) cellPress.current = null;
@@ -921,6 +1092,7 @@ export const MarkdownPreview = memo(function MarkdownPreview({ source, extension
         startPressedText();
       }}
       onPointerCancel={event => {
+        if (rangePress.current?.pointerId === event.pointerId) rangePress.current = undefined;
         if (cellPress.current?.pointerId === event.pointerId) cellPress.current = null;
         if (textPress.current?.pointerId === event.pointerId) textPress.current = null;
       }}>
